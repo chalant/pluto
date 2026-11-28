@@ -1,11 +1,12 @@
-"""Tests for JetStream failure classification, Nats-Msg-Id deduplication, and transient retries.
+"""Tests for JetStream failure classification, Nats-Msg-Id deduplication, ordering under ack failures, and retries.
 
 Covers:
   (a) Transient publish/read failures against a real NATS server (TCP proxy drop mid-run, server restart mid-run,
-      and Nats-Msg-Id deduplication on ambiguous publishes).
+      Nats-Msg-Id deduplication and explicit duplicate_window, and reconnect budget bounded by timeout).
   (b) Permanent failures (MaxPayloadError, wrong stream config / BadRequestError) failing fast with BusError, not
-      10 retries and not PublishFailed.
-  (c) Unit-level classification of all reachable nats-py / asyncio exceptions.
+      retried and not PublishFailed.
+  (c) Unit-level classification of all reachable nats-py / asyncio exceptions, deterministic ordering under ack
+      failures and disconnect pending-buffer clearing, and LogBus error latching.
 """
 import asyncio
 import json
@@ -18,6 +19,8 @@ import threading
 import time
 import unittest
 import uuid
+from collections import deque
+from types import SimpleNamespace
 from unittest import mock
 
 from tests import nats_support
@@ -27,14 +30,15 @@ nats_support.require_module()
 import nats  # noqa: E402
 import nats.errors  # noqa: E402
 import nats.js.errors  # noqa: E402
+from nats.js.api import PubAck  # noqa: E402
 
 from pluto import examples  # noqa: E402
 from pluto.bus import BusError, InMemoryBus, PublishFailed, SerializingBus, Start  # noqa: E402
 from pluto.bus.jetstream import (  # noqa: E402
     DEFAULT_URL,
     JetStreamLog,
-    is_transient_publish_error,
-    is_transient_read_error,
+    _Outgoing,
+    is_transient_error,
     server_available,
 )
 from pluto.bus.log import LogBus  # noqa: E402
@@ -157,16 +161,14 @@ class _DroppingTcpProxy:
 class ClassificationTests(unittest.TestCase):
     """(c) Unit-level classification of every nats-py / asyncio exception class."""
 
-    def test_transient_publish_errors(self):
+    def test_transient_errors(self):
         transient = [
             TimeoutError(),
             asyncio.TimeoutError(),
-            OSError("reset"),
-            ConnectionResetError("reset"),
             nats.errors.TimeoutError(),
             nats.errors.FlushTimeoutError(),
-            nats.errors.ConnectionClosedError(),
-            nats.errors.ConnectionDrainingError(),
+            nats.js.errors.FetchTimeoutError(),
+            nats.js.errors.FetchDisconnectedError(),
             nats.errors.ConnectionReconnectingError(),
             nats.errors.OutboundBufferLimitError(),
             nats.errors.StaleConnectionError(),
@@ -178,10 +180,14 @@ class ClassificationTests(unittest.TestCase):
         ]
         for err in transient:
             with self.subTest(err=type(err).__name__):
-                self.assertTrue(is_transient_publish_error(err))
+                self.assertTrue(is_transient_error(err))
 
-    def test_permanent_publish_errors(self):
+    def test_permanent_errors(self):
         permanent = [
+            OSError("reset"),
+            ConnectionResetError("reset"),
+            nats.errors.ConnectionClosedError(),
+            nats.errors.ConnectionDrainingError(),
             nats.errors.MaxPayloadError(),
             nats.errors.BadSubjectError(),
             nats.errors.BadHeaderError("X-Bad"),
@@ -205,50 +211,339 @@ class ClassificationTests(unittest.TestCase):
         ]
         for err in permanent:
             with self.subTest(err=type(err).__name__):
-                self.assertFalse(is_transient_publish_error(err))
+                self.assertFalse(is_transient_error(err))
 
-    def test_read_error_classification(self):
-        for err in (
-            TimeoutError(),
-            nats.errors.TimeoutError(),
-            nats.js.errors.FetchTimeoutError(),
-            nats.js.errors.FetchDisconnectedError(),
-            nats.errors.ConnectionClosedError(),
-            nats.errors.ConnectionDrainingError(),
-            nats.errors.OutboundBufferLimitError(),
+    def test_fail_always_wraps_as_plain_bus_error_preserving_cause(self):
+        for cause in (
             nats.js.errors.ServiceUnavailableError(code=503, description="unavailable"),
-            nats.js.errors.ServerError(code=500, description="server error"),
-            nats.js.errors.PinIdMismatchError(code=423, description="pin mismatch"),
+            nats.errors.MaxPayloadError(),
         ):
-            with self.subTest(transient_read=type(err).__name__):
-                self.assertTrue(is_transient_read_error(err))
+            log = JetStreamLog.__new__(JetStreamLog)
+            log._failure = None
+            log._fail(cause)
+            self.assertIsInstance(log._failure, BusError)
+            self.assertNotIsInstance(log._failure, PublishFailed)
+            self.assertIs(log._failure.__cause__, cause)
 
-        for err in (
-            nats.js.errors.NotFoundError(code=404, description="not found"),
-            nats.js.errors.BadRequestError(code=400, description="bad request"),
-            nats.js.errors.APIError(code=403, description="forbidden"),
-            nats.errors.SlowConsumerError("s", "r", 1, None),
-            nats.errors.BadSubscriptionError(),
-            ValueError("bad"),
-        ):
-            with self.subTest(permanent_read=type(err).__name__):
-                self.assertFalse(is_transient_read_error(err))
+    def test_log_bus_latches_bus_error_and_publish_with_retry_never_retries_it(self):
+        class FailingLog:
+            first_position = 1
+            read_calls = 0
 
-    def test_fail_wraps_transient_as_publish_failed_and_permanent_as_bus_error(self):
-        log = JetStreamLog.__new__(JetStreamLog)
-        log._failure = None
-        cause_t = nats.js.errors.ServiceUnavailableError(code=503, description="unavailable")
-        log._fail(cause_t)
-        self.assertIsInstance(log._failure, PublishFailed)
-        self.assertIs(log._failure.__cause__, cause_t)
+            def append(self, topic: str, data: bytes) -> None:
+                pass
 
-        log2 = JetStreamLog.__new__(JetStreamLog)
-        log2._failure = None
-        cause_p = nats.errors.MaxPayloadError()
-        log2._fail(cause_p)
-        self.assertIsInstance(log2._failure, BusError)
-        self.assertNotIsInstance(log2._failure, PublishFailed)
-        self.assertIs(log2._failure.__cause__, cause_p)
+            def read_new(self, wait: float = 0.0, complete: bool = True):
+                self.read_calls += 1
+                raise BusError("NATS did not take a message: ServiceUnavailableError: unavailable")
+
+            def close(self) -> None:
+                pass
+
+        log = FailingLog()
+        bus = LogBus(log)
+        bus.publish("t", b"1", type="t", logical_ts=0, producer_id="p")
+
+        with self.assertRaises(BusError) as first:
+            bus.run_until_idle()
+        self.assertNotIsInstance(first.exception, PublishFailed)
+        self.assertEqual(log.read_calls, 1)
+
+        # LogBus latches the failure: subsequent calls fail immediately without calling the log again,
+        # and publish_with_retry does not retry a BusError (only PublishFailed).
+        publish_calls = 0
+        orig_publish = bus.publish
+
+        def counting_publish(*args, **kwargs):
+            nonlocal publish_calls
+            publish_calls += 1
+            return orig_publish(*args, **kwargs)
+
+        with mock.patch.object(bus, "publish", side_effect=counting_publish):
+            with self.assertRaises(BusError) as second:
+                phases.publish_with_retry(
+                    bus, "t", b"2", msg_id="m-2", type="t", logical_ts=1, producer_id="p"
+                )
+        self.assertIs(second.exception, first.exception)
+        self.assertEqual(publish_calls, 1)
+        self.assertEqual(log.read_calls, 1)
+
+
+class _StubBroker:
+    """In-memory stand-in for a JetStream stream + pull consumer + nats Client for deterministic unit tests."""
+
+    def __init__(self) -> None:
+        self.stream: list[SimpleNamespace] = []
+        self.seen_ids: dict[str, int] = {}
+        self.cursor = 0
+        self.nc = SimpleNamespace(_pending=[], _pending_data_size=0, is_reconnecting=False, last_error=None)
+
+    def store(self, subject: str, data: bytes, headers: dict[str, str]) -> PubAck:
+        msg_id = headers.get("Nats-Msg-Id")
+        if msg_id is not None and msg_id in self.seen_ids:
+            return PubAck(stream="stubns", seq=self.seen_ids[msg_id], duplicate=True)
+        seq = len(self.stream) + 1
+        msg = SimpleNamespace(
+            subject=subject,
+            data=data,
+            headers=dict(headers),
+            metadata=SimpleNamespace(sequence=SimpleNamespace(stream=seq)),
+        )
+        self.stream.append(msg)
+        if msg_id is not None:
+            self.seen_ids[msg_id] = seq
+        return PubAck(stream="stubns", seq=seq, duplicate=False)
+
+    async def fetch(self, batch: int, timeout: float = 1.0):
+        if self.cursor < len(self.stream):
+            end = min(len(self.stream), self.cursor + batch)
+            msgs = self.stream[self.cursor : end]
+            self.cursor = end
+            return msgs
+        await asyncio.sleep(0.01)
+        raise TimeoutError()
+
+    async def consumer_info(self):
+        return SimpleNamespace(num_pending=len(self.stream) - self.cursor)
+
+    async def stream_info(self, namespace: str):
+        return SimpleNamespace(state=SimpleNamespace(first_seq=1 if self.stream else 0))
+
+
+def _make_stub_log(broker: _StubBroker, publish_async, *, timeout: float = 2.0) -> JetStreamLog:
+    log = JetStreamLog.__new__(JetStreamLog)
+    log.namespace = "stubns"
+    log._prefix = "stubns."
+    log._id = "log123456789"
+    log._timeout = timeout
+    log._window = max(120.0, 4 * timeout)
+    log._span = min(2 * timeout, log._window / 2)
+    log._unavailable_span = min(timeout, 5.0)
+    log._appended = 0
+    log._own_read = 0
+    log._failure = None
+    log._closed = False
+    log._new_queue = deque()
+    log._retry_queue = []
+    log._inflight = {}
+    log._resent = set()
+    log._wake = asyncio.Event()
+    log._connected = asyncio.Event()
+    log._connected.set()
+    log._sending = False
+    log._stopped = False
+    log._epoch = 0
+    log._retry_after = 0.0
+    log._failures = 0
+    log._unavailable_since = None
+    log._ack_seq = {}
+    log._read_seq = 0
+    log._nc = broker.nc
+    log._js = SimpleNamespace(publish_async=publish_async, stream_info=broker.stream_info)
+    log._sub = SimpleNamespace(fetch=broker.fetch, consumer_info=broker.consumer_info)
+    return log
+
+
+class JetStreamOrderAndDisconnectUnitTests(unittest.TestCase):
+    """Deterministic unit tests for ordering under async ack failures, disconnect pending buffer, and _on_error."""
+
+    def test_async_ack_failure_with_later_message_stored_raises_order_error(self):
+        async def run():
+            broker = _StubBroker()
+            attempts: dict[int, int] = {}
+
+            async def publish_async(subject, data, headers=None):
+                num = int(headers["Pluto-N"])
+                attempts[num] = attempts.get(num, 0) + 1
+                fut = asyncio.get_running_loop().create_future()
+                if num == 1 and attempts[num] == 1:
+                    # N's ack fails asynchronously (not stored) while N+1 is in flight and succeeds.
+                    asyncio.get_running_loop().call_soon(fut.set_exception, nats.js.errors.NoStreamResponseError())
+                else:
+                    ack = broker.store(subject, data, headers)
+                    asyncio.get_running_loop().call_soon(fut.set_result, ack)
+                return fut
+
+            log = _make_stub_log(broker, publish_async)
+            sender = asyncio.create_task(log._send_loop())
+            try:
+                for topic, data in (("a", b"1"), ("b", b"2")):
+                    log._appended += 1
+                    log._enqueue(_Outgoing(log._prefix + topic, data, log._appended))
+
+                # Wait until N+1 is stored at seq 1 and the retried N is stored behind it at seq 2.
+                while len(broker.stream) < 2 or 1 not in log._ack_seq:
+                    await asyncio.sleep(0.005)
+
+                with self.assertRaises(BusError) as ctx:
+                    await log._fetch(0.0, False)
+            finally:
+                log._stopped = True
+                sender.cancel()
+                await asyncio.gather(sender, return_exceptions=True)
+
+            msg = str(ctx.exception)
+            self.assertIn("message 1", msg)
+            self.assertIn("stored after messages that were appended after it", msg)
+            self.assertNotIn("stream's limits", msg)
+            self.assertEqual([int(m.headers["Pluto-N"]) for m in broker.stream], [2, 1])
+
+        asyncio.run(run())
+
+    def test_on_error_503_with_later_message_stored_raises_order_error(self):
+        """Matches nats-py 2.17: APIError from _handle_async_reply arrives at error_cb instead of the future."""
+        async def run():
+            broker = _StubBroker()
+            attempts: dict[int, int] = {}
+
+            async def publish_async(subject, data, headers=None):
+                num = int(headers["Pluto-N"])
+                attempts[num] = attempts.get(num, 0) + 1
+                fut = asyncio.get_running_loop().create_future()
+                if num == 1 and attempts[num] == 1:
+                    # Leave future unresolved; nats-py 2.17 raises 503 into error_cb instead.
+                    asyncio.get_running_loop().create_task(
+                        log._on_error(nats.js.errors.ServiceUnavailableError(code=503, description="unavailable"))
+                    )
+                else:
+                    ack = broker.store(subject, data, headers)
+                    fut.set_result(ack)
+                return fut
+
+            log = _make_stub_log(broker, publish_async)
+            sender = asyncio.create_task(log._send_loop())
+            try:
+                for topic, data in (("a", b"1"), ("b", b"2")):
+                    log._appended += 1
+                    log._enqueue(_Outgoing(log._prefix + topic, data, log._appended))
+
+                with self.assertRaises(BusError) as ctx:
+                    await log._fetch(0.0, False)
+            finally:
+                log._stopped = True
+                sender.cancel()
+                await asyncio.gather(sender, return_exceptions=True)
+
+            msg = str(ctx.exception)
+            self.assertIn("message 1", msg)
+            self.assertIn("stored after messages that were appended after it", msg)
+            self.assertNotIn("stream's limits", msg)
+
+        asyncio.run(run())
+
+    def test_transient_ack_failures_preserving_order_recover_cleanly(self):
+        async def run():
+            broker = _StubBroker()
+            attempts: dict[int, int] = {}
+
+            async def publish_async(subject, data, headers=None):
+                num = int(headers["Pluto-N"])
+                attempts[num] = attempts.get(num, 0) + 1
+                fut = asyncio.get_running_loop().create_future()
+                if attempts[num] == 1:
+                    asyncio.get_running_loop().call_soon(fut.set_exception, nats.js.errors.NoStreamResponseError())
+                else:
+                    ack = broker.store(subject, data, headers)
+                    asyncio.get_running_loop().call_soon(fut.set_result, ack)
+                return fut
+
+            log = _make_stub_log(broker, publish_async)
+            sender = asyncio.create_task(log._send_loop())
+            try:
+                for topic, data in (("a", b"1"), ("b", b"2")):
+                    log._appended += 1
+                    log._enqueue(_Outgoing(log._prefix + topic, data, log._appended))
+
+                entries = await log._fetch(0.0, False)
+            finally:
+                log._stopped = True
+                sender.cancel()
+                await asyncio.gather(sender, return_exceptions=True)
+
+            self.assertEqual(entries, [(1, "a", b"1", 1), (2, "b", b"2", 2)])
+
+        asyncio.run(run())
+
+    def test_disconnect_clears_pending_buffer_and_preserves_order_with_dedup(self):
+        """Message 1 stored (ack lost), 2 lost on wire, 3 still in nc._pending: disconnect clears _pending,
+        requeues 1..3 in append order, server deduplicates 1 and stores 2 then 3 with zero loss or reordering."""
+        async def run():
+            broker = _StubBroker()
+            disconnected = False
+            sent_headers: list[dict[str, str]] = []
+
+            async def publish_async(subject, data, headers=None):
+                num = int(headers["Pluto-N"])
+                sent_headers.append(dict(headers))
+                fut = asyncio.get_running_loop().create_future()
+                if not disconnected:
+                    if num == 1:
+                        # Stored on server, but PubAck is lost before disconnect.
+                        broker.store(subject, data, headers)
+                    elif num == 2:
+                        # Written to socket, lost on wire (not stored).
+                        pass
+                    elif num == 3:
+                        # Still sitting in nats-py's _pending buffer when disconnect happens.
+                        broker.nc._pending.append(b"HPUB stubns.c ...")
+                        broker.nc._pending_data_size += len(broker.nc._pending[-1])
+                    return fut
+                ack = broker.store(subject, data, headers)
+                asyncio.get_running_loop().call_soon(fut.set_result, ack)
+                return fut
+
+            log = _make_stub_log(broker, publish_async)
+            sender = asyncio.create_task(log._send_loop())
+            try:
+                for topic, data in (("a", b"1"), ("b", b"2"), ("c", b"3")):
+                    log._appended += 1
+                    log._enqueue(_Outgoing(log._prefix + topic, data, log._appended))
+
+                while len(log._inflight) < 3:
+                    await asyncio.sleep(0.005)
+
+                self.assertEqual(len(broker.stream), 1)
+                self.assertEqual(len(broker.nc._pending), 1)
+
+                disconnected = True
+                await log._on_disconnect()
+                self.assertEqual(broker.nc._pending, [])
+                self.assertEqual(broker.nc._pending_data_size, 0)
+                self.assertEqual([item.number for item in log._retry_queue], [1, 2, 3])
+
+                await log._on_reconnect()
+                entries = await log._fetch(0.0, False)
+            finally:
+                log._stopped = True
+                sender.cancel()
+                await asyncio.gather(sender, return_exceptions=True)
+
+            self.assertEqual(entries, [(1, "a", b"1", 1), (2, "b", b"2", 2), (3, "c", b"3", 3)])
+            self.assertEqual(len(broker.stream), 3)
+            # Every append carried Nats-Msg-Id = <log id>:<number>, identical across retries.
+            self.assertEqual(
+                [h["Nats-Msg-Id"] for h in sent_headers],
+                [f"{log._id}:1", f"{log._id}:2", f"{log._id}:3", f"{log._id}:1", f"{log._id}:2", f"{log._id}:3"],
+            )
+
+        asyncio.run(run())
+
+    def test_on_error_permanent_errors_fail_fast(self):
+        async def run():
+            for err in (
+                nats.js.errors.BadRequestError(code=400, description="bad"),
+                nats.js.errors.NotFoundError(code=404, description="missing"),
+                json.JSONDecodeError("malformed", "x", 0),
+                nats.errors.SlowConsumerError("s", "r", 1, None),
+            ):
+                with self.subTest(err=type(err).__name__):
+                    broker = _StubBroker()
+                    log = _make_stub_log(broker, mock.AsyncMock())
+                    await log._on_error(err)
+                    self.assertIsInstance(log._failure, BusError)
+                    self.assertIs(log._failure.__cause__, err)
+
+        asyncio.run(run())
 
 
 @nats_support.needs_server
@@ -299,28 +594,49 @@ class JetStreamPermanentFailureTests(unittest.TestCase):
 class JetStreamTransientRetryTests(ZiplinePlutoFixture):
     """(a) Real NATS server transient failures: proxy drop mid-run, server restart, and Nats-Msg-Id dedup."""
 
-    def test_nats_msg_id_header_is_sent_and_deduplicates_on_server(self):
+    def test_nats_msg_id_header_is_sent_for_every_append_and_deduplicates_on_server(self):
         log = JetStreamLog(drop_on_close=True)
         bus = LogBus(log)
         self.addCleanup(bus.close)
 
+        seen = []
+        bus.subscribe("t", lambda d: seen.append((d.envelope.msg_id, d.envelope.payload)), start=Start.EARLIEST)
+        # Two publishes with the same bus msg_id must both deliver (S7), yet each append gets its own Nats-Msg-Id.
         bus.publish("t", b"hello", type="t", logical_ts=0, producer_id="p", msg_id="det-id-1")
+        bus.publish("t", b"hello-again", type="t", logical_ts=1, producer_id="p", msg_id="det-id-1")
         bus.run_until_idle()
+        self.assertEqual(seen, [("det-id-1", b"hello"), ("det-id-1", b"hello-again")])
 
-        # Publishing again directly with the same Nats-Msg-Id is deduplicated by JetStream.
-        async def check_dedup():
-            raw = await log._js.get_msg(log.namespace, 1)
+        # Direct Log.append (no bus msg_id at all) also carries Nats-Msg-Id: <log id>:<number>.
+        raw_log = JetStreamLog(drop_on_close=True, max_age=60.0)
+        self.addCleanup(raw_log.close)
+        raw_log.append("t", b"direct")
+        raw_log.read_new()
+
+        async def check_dedup(target, seq):
+            raw = await target._js.get_msg(target.namespace, seq)
             sent_id = raw.headers.get("Nats-Msg-Id")
-            ack = await log._js.publish(
-                log.namespace + ".t", b"hello", headers={"Nats-Msg-Id": sent_id}
+            ack = await target._js.publish(
+                target.namespace + ".t", raw.data, headers={"Nats-Msg-Id": sent_id}
             )
-            info = await log._js.stream_info(log.namespace)
-            return sent_id, ack.duplicate, info.state.messages
+            info = await target._js.stream_info(target.namespace)
+            return sent_id, ack.duplicate, info.state.messages, info.config.duplicate_window
 
-        sent_id, duplicate, msgs = log._io.call(check_dedup(), 10)
-        self.assertIn("det-id-1", sent_id)
-        self.assertTrue(duplicate)
-        self.assertEqual(msgs, 1)
+        id1, dup1, msgs1, win1 = log._io.call(check_dedup(log, 1), 10)
+        id2, dup2, msgs2, _ = log._io.call(check_dedup(log, 2), 10)
+        self.assertEqual(id1, f"{log._id}:1")
+        self.assertEqual(id2, f"{log._id}:2")
+        self.assertTrue(dup1)
+        self.assertTrue(dup2)
+        self.assertEqual(msgs1, 2)
+        self.assertEqual(msgs2, 2)
+        self.assertGreaterEqual(win1, 120.0)
+
+        raw_id, raw_dup, raw_msgs, raw_win = raw_log._io.call(check_dedup(raw_log, 1), 10)
+        self.assertEqual(raw_id, f"{raw_log._id}:1")
+        self.assertTrue(raw_dup)
+        self.assertEqual(raw_msgs, 1)
+        self.assertEqual(raw_win, 60.0)
 
     def test_proxy_drop_mid_run_produces_identical_frame(self):
         # Baseline in-memory run
@@ -401,6 +717,52 @@ class JetStreamTransientRetryTests(ZiplinePlutoFixture):
             bus.run_until_idle()
             self.assertEqual(seen, [b"%d" % i for i in range(10)])
             bus.close()
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=5)
+
+    @unittest.skipUnless(os.path.exists(NATS_SERVER_BIN), "nats-server binary not found")
+    def test_reconnect_exhaustion_is_bounded_by_timeout(self):
+        store_dir = tempfile.mkdtemp(prefix="nats_exhaust_", dir=SCRATCH_ROOT)
+        self.addCleanup(lambda: shutil.rmtree(store_dir, ignore_errors=True))
+        port = _free_port()
+        url = f"nats://127.0.0.1:{port}"
+
+        proc = subprocess.Popen(
+            [NATS_SERVER_BIN, "-js", "-p", str(port), "-sd", store_dir],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if server_available(url, timeout=0.2):
+                break
+            time.sleep(0.05)
+        else:
+            proc.terminate()
+            self.fail("nats-server did not start in time")
+
+        try:
+            log = JetStreamLog(drop_on_close=False, url=url, timeout=0.6)
+            bus = LogBus(log)
+            bus.publish("t", b"before", type="t", logical_ts=0, producer_id="p")
+            bus.run_until_idle()
+
+            proc.terminate()
+            proc.wait(timeout=5)
+
+            started = time.monotonic()
+            bus.publish("t", b"during-outage", type="t", logical_ts=1, producer_id="p")
+            with self.assertRaises(BusError) as ctx:
+                bus.run_until_idle()
+            elapsed = time.monotonic() - started
+            self.assertLess(elapsed, 4.0)
+            self.assertIn("0.6 s", str(ctx.exception))
+            try:
+                bus.close()
+            except BusError:
+                pass
         finally:
             if proc.poll() is None:
                 proc.terminate()
