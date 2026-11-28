@@ -82,11 +82,14 @@ The bus of a run can be a networked one: `StrategyManager(..., bus=SerializingBu
 phase ends when every expected `done` is in the log, not when the local bus is idle (`PhaseDriver` polls the bus, with a deadline
 of its own, `Controller(phase_timeout=...)`, that names the participant that did not answer); `publish` does not wait for the
 broker; the result of a run in one process is the in-memory result, exact (`tests/test_pluto_jetstream_run.py`).
-Transient JetStream publish failures (connection drops, `NoStreamResponseError`, `ServiceUnavailableError`, `ServerError`, timeouts)
-are retried with the deterministic `Nats-Msg-Id` header so JetStream's duplicate window drops ambiguous repeats, and surface as
-`PublishFailed` (preserving `__cause__`) if retries are exhausted; transient read/fetch failures (`FetchDisconnectedError`,
-`ServiceUnavailableError`, `ServerError`, timeouts) are retried boundedly on the read side (reads have no side effects);
-permanent failures (`MaxPayloadError`, `BadRequestError`, `NotFoundError`, auth/subject/header errors) fail fast with `BusError`.
+Every append carries `Nats-Msg-Id: <log id>:<number>` against an explicit stream `duplicate_window` (`max(120 s, 4 x timeout)`,
+capped by `max_age`), and `JetStreamLog` retries transient publish and read failures internally: a server outage of up to
+`timeout` s (default 30 s, aligned with nats-py reconnect attempts) and stream-unavailable responses (`NoStreamResponseError`,
+`ServiceUnavailableError`, `ServerError`) of up to `min(timeout, 5)` s, never resending past half the duplicate window.
+Permanent failures (`MaxPayloadError`, `BadRequestError`, `NotFoundError`, `json.JSONDecodeError`, `SlowConsumerError`,
+auth/subject/header errors, a closed connection) fail fast; any failure that escapes `JetStreamLog` is a `BusError` (preserving
+`__cause__`), which `LogBus._read` latches permanently so the run aborts at the next bus call (`publish_with_retry` in
+`pluto/control/phases.py` only retries `PublishFailed`, which only `SeededFaultBus` raises, and never retries `LogBus` errors).
 Components in other processes, and their registry, are not built yet.
 Stage 1 supports only the in-process runtime that runs its clock event synchronously (`running_behavior.Blocking`): its batch
 of orders is on the bus when its handler returns, and the `done` of the trade phase says how many orders it sent. A
@@ -208,7 +211,7 @@ $ENV/bin/python -m pytest -p no:randomly tests
 | `tests/test_pluto_phases_run.py` | whole runs driven by phases: `buy_and_hold`, `momentum_pipeline` and two scenarios give the same frames over `InMemoryBus` and `SerializingBus(InMemoryBus)`; the messages of a run and the order counts of its `done`s; a failing strategy aborts the run with a `PhaseError` |
 | `tests/test_pluto_phase_order.py` | whole runs and the fake-book tests with three runtimes on buses that deliver the messages of a phase in a random order (seeded) and in the order of publication: the same frames, the same submitted orders (a run must not rely on S3 between producers) |
 | `tests/test_pluto_jetstream_run.py` | whole runs (`buy_and_hold`, `cancel_orders`, `dividends`) with the bus of the run on a NATS JetStream stream: the frame is the in-memory one, exact (skipped without a server; `PLUTO_NATS_URL` to point elsewhere) |
-| `tests/test_jetstream_retry.py` | JetStream failure classification, `Nats-Msg-Id` deduplication, fast `BusError` on permanent failures, and full runs / restarts recovering from transient connection drops |
+| `tests/test_jetstream_retry.py` | JetStream failure classification, `Nats-Msg-Id` deduplication and `duplicate_window`, order error under async ack failures, disconnect `_pending` clearing, reconnect timeout budget, fast `BusError` on permanent failures, and full runs / restarts recovering from transient connection drops |
 
 Tolerance policy: **Pluto against the vendored Zipline is exact** (`rtol=0, atol=0`), on every
 common column of the five examples and of the scenarios; against the stored expected set
