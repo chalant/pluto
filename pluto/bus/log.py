@@ -54,7 +54,7 @@ class Log(Protocol):
     """The position of the first message a new log holds (1 for JetStream). A bus whose first read starts above it knows
     that the log's own limits dropped the history before it: replay from before that is `PositionTooOld`."""
 
-    def append(self, topic: str, data: bytes) -> None:
+    def append(self, topic: str, data: bytes, msg_id: str | None = None) -> None:
         """Send a message, in order after the ones appended before; does not wait for the broker."""
 
     def read_new(self, wait: float = 0.0, complete: bool = True) -> list[tuple[int, str, bytes, int | None]]:
@@ -132,7 +132,7 @@ class LogBus(InMemoryBus):
         data = encode(
             (msg_id, key, type, logical_ts, phase, producer_id, seq, correlation_id, reply_to, schema_version), payload
         )
-        self._log.append(topic, data)
+        self._log.append(topic, data, msg_id=msg_id)
         receipt = Receipt(msg_id, lambda: self._position_of_receipt(receipt))
         self._unresolved.append((receipt, topic))
         self._dirty = True
