@@ -614,7 +614,11 @@ class JetStreamLog:
                     try:
                         await asyncio.wait_for(self._connected.wait(), remaining)
                     except TimeoutError:
-                        pass
+                        if self._failure is not None:
+                            raise self._failure from None
+                        raise BusError(
+                            f"the connection to NATS was lost and not restored within {self._timeout:g} s"
+                        ) from error
 
     async def _fetch(self, wait: float, complete: bool) -> list[tuple[int, str, bytes, int | None]]:
         entries: list[tuple[int, str, bytes, int | None]] = []
