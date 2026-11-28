@@ -380,7 +380,7 @@ class JetStreamLog:
                     await asyncio.sleep(min(_RETRY_DELAY * (attempt - 1), 0.2))
                 headers = {_LOG_HEADER: self._id, _NUMBER_HEADER: str(number)}
                 if msg_id is not None:
-                    headers[_MSG_ID_HEADER] = msg_id
+                    headers[_MSG_ID_HEADER] = f"{msg_id}#{self._id}:{number}"
                 ack = await self._js.publish_async(subject, data, headers=headers)
             except asyncio.CancelledError:
                 raise

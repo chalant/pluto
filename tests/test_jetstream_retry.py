@@ -309,13 +309,16 @@ class JetStreamTransientRetryTests(ZiplinePlutoFixture):
 
         # Publishing again directly with the same Nats-Msg-Id is deduplicated by JetStream.
         async def check_dedup():
+            raw = await log._js.get_msg(log.namespace, 1)
+            sent_id = raw.headers.get("Nats-Msg-Id")
             ack = await log._js.publish(
-                log.namespace + ".t", b"hello", headers={"Nats-Msg-Id": "det-id-1"}
+                log.namespace + ".t", b"hello", headers={"Nats-Msg-Id": sent_id}
             )
             info = await log._js.stream_info(log.namespace)
-            return ack.duplicate, info.state.messages
+            return sent_id, ack.duplicate, info.state.messages
 
-        duplicate, msgs = log._io.call(check_dedup(), 10)
+        sent_id, duplicate, msgs = log._io.call(check_dedup(), 10)
+        self.assertIn("det-id-1", sent_id)
         self.assertTrue(duplicate)
         self.assertEqual(msgs, 1)
 
