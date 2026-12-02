@@ -97,6 +97,11 @@ class BrokerService(object):
         """Starting cash of the book."""
         return self._capital
 
+    @property
+    def sequence(self) -> int:
+        """Sequence number of the last event published to the stream of the book (0 before any write)."""
+        return self._sequence
+
     def attach_market(self, market):
         """The market that fills the open orders.
 
@@ -148,8 +153,13 @@ class BrokerService(object):
 
     def held_sids(self, calendar_name):
         """The sids of the positions of the calendar that hold something (amount not zero), in the order of
-        ``get_positions``: what the controller prices (it is told, over the bus, in the broker's account done)."""
-        return [position.asset.sid for position in self.get_positions(calendar_name) if position.amount != 0]
+        ``position_tracker.positions`` (same order as ``get_positions`` without mutating ``_positions_store``): what
+        the controller prices (it is told, over the bus, in the broker's account done)."""
+        return [
+            asset.sid
+            for asset, position in self._ledgers[calendar_name].position_tracker.positions.items()
+            if position.amount != 0
+        ]
 
     def get_open_orders(self, calendar_name):
         """Copies of the open orders by asset (only the assets that have some)."""

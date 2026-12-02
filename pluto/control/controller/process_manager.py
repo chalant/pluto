@@ -7,7 +7,7 @@ from pluto.setup import run_setup
 
 from pluto.coms.utils import conversions
 
-from protos import broker_pb2, phases_pb2
+from protos import broker_pb2
 
 
 class StrategyManager(object):
@@ -60,7 +60,7 @@ class StrategyManager(object):
         self._conflicting = []
 
         # the broker side answers the phases on the bus of the run
-        participants.BrokerParticipant(self._bus, self)
+        self._participant = participants.BrokerParticipant(self._bus, self)
 
     @property
     def bus(self) -> Bus:
@@ -197,8 +197,8 @@ class StrategyManager(object):
         return self._received_batches.get(process_id, 0)
 
     def add_strategy(self, process):
-        """Takes the strategy of ``process`` (anything with a ``process_id``) into the run and says so on the bus
-        (``registry.runtime``): the controller expects its runtime in the phases from now on. The runtime answers on the
+        """Takes the strategy of ``process`` (anything with a ``process_id``) into the run: the broker's ``done`` of
+        the book phase tells the controller the registered runtimes in registration order. The runtime answers on the
         bus by itself (it is built by whoever runs the strategy, from the bus)."""
         process_id = process.process_id
 
@@ -208,17 +208,6 @@ class StrategyManager(object):
             self._session_ids.append(process_id)
 
         self._broker_states[process_id] = broker_pb2.BrokerState()
-
-        phases.publish_with_retry(
-            self._bus,
-            phases.REGISTRY_TOPIC,
-            phases_pb2.RuntimeRegistered(process_id=process_id),
-            msg_id=phases.registry_msg_id(process_id),
-            type=phases.message_type(phases_pb2.RuntimeRegistered),
-            logical_ts=0,
-            producer_id=phases.BROKER_ID,
-            phase=0,
-            key='')
 
     def add_data_portal(self, calendar_name, data_portal):
         self._service.add_data_portal(calendar_name, data_portal)

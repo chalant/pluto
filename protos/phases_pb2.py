@@ -27,7 +27,7 @@ from protos import clock_pb2 as protos_dot_clock__pb2
 from protos import broker_pb2 as protos_dot_broker__pb2
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x13protos/phases.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x12protos/clock.proto\x1a\x13protos/broker.proto\"|\n\x0bSignalEvent\x12-\n\ttimestamp\x18\x01 \x01(\x0b\x32\x1a.google.protobuf.Timestamp\x12\x17\n\x06signal\x18\x02 \x01(\x0b\x32\x07.Signal\x12%\n\x10last_sale_prices\x18\x03 \x03(\x0b\x32\x0b.AssetPrice\"Q\n\x0c\x41\x63\x63ountEvent\x12\x1a\n\x05\x63lock\x18\x01 \x01(\x0b\x32\x0b.ClockEvent\x12%\n\x10last_sale_prices\x18\x02 \x03(\x0b\x32\x0b.AssetPrice\"E\n\rRuntimeOrders\x12\x13\n\x0bparticipant\x18\x01 \x01(\t\x12\x0e\n\x06orders\x18\x02 \x01(\r\x12\x0f\n\x07\x62\x61tches\x18\x03 \x01(\r\"K\n\x0bSubmitEvent\x12\x1a\n\x05\x63lock\x18\x01 \x01(\x0b\x32\x0b.ClockEvent\x12 \n\x08runtimes\x18\x02 \x03(\x0b\x32\x0e.RuntimeOrders\"4\n\rHeldPositions\x12\x15\n\rcalendar_name\x18\x01 \x01(\t\x12\x0c\n\x04sids\x18\x02 \x03(\r\"}\n\tPhaseDone\x12\r\n\x05phase\x18\x01 \x01(\t\x12\x13\n\x0bparticipant\x18\x02 \x01(\t\x12\x0e\n\x06orders\x18\x03 \x01(\r\x12\x0f\n\x07\x62\x61tches\x18\x04 \x01(\r\x12\r\n\x05\x65rror\x18\x05 \x01(\t\x12\x1c\n\x04held\x18\x06 \x03(\x0b\x32\x0e.HeldPositions\"\'\n\x11RuntimeRegistered\x12\x12\n\nprocess_id\x18\x01 \x01(\t\"0\n\rMetricsFailed\x12\x10\n\x08sequence\x18\x01 \x01(\x04\x12\r\n\x05\x65rror\x18\x02 \x01(\tb\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x13protos/phases.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x12protos/clock.proto\x1a\x13protos/broker.proto\"|\n\x0bSignalEvent\x12-\n\ttimestamp\x18\x01 \x01(\x0b\x32\x1a.google.protobuf.Timestamp\x12\x17\n\x06signal\x18\x02 \x01(\x0b\x32\x07.Signal\x12%\n\x10last_sale_prices\x18\x03 \x03(\x0b\x32\x0b.AssetPrice\"Q\n\x0c\x41\x63\x63ountEvent\x12\x1a\n\x05\x63lock\x18\x01 \x01(\x0b\x32\x0b.ClockEvent\x12%\n\x10last_sale_prices\x18\x02 \x03(\x0b\x32\x0b.AssetPrice\"E\n\rRuntimeOrders\x12\x13\n\x0bparticipant\x18\x01 \x01(\t\x12\x0e\n\x06orders\x18\x02 \x01(\r\x12\x0f\n\x07\x62\x61tches\x18\x03 \x01(\r\"K\n\x0bSubmitEvent\x12\x1a\n\x05\x63lock\x18\x01 \x01(\x0b\x32\x0b.ClockEvent\x12 \n\x08runtimes\x18\x02 \x03(\x0b\x32\x0e.RuntimeOrders\"4\n\rHeldPositions\x12\x15\n\rcalendar_name\x18\x01 \x01(\t\x12\x0c\n\x04sids\x18\x02 \x03(\r\"\x8f\x01\n\tPhaseDone\x12\r\n\x05phase\x18\x01 \x01(\t\x12\x13\n\x0bparticipant\x18\x02 \x01(\t\x12\x0e\n\x06orders\x18\x03 \x01(\r\x12\x0f\n\x07\x62\x61tches\x18\x04 \x01(\r\x12\r\n\x05\x65rror\x18\x05 \x01(\t\x12\x1c\n\x04held\x18\x06 \x03(\x0b\x32\x0e.HeldPositions\x12\x10\n\x08runtimes\x18\x07 \x03(\t\"0\n\rMetricsFailed\x12\x10\n\x08sequence\x18\x01 \x01(\x04\x12\r\n\x05\x65rror\x18\x02 \x01(\tb\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
@@ -44,10 +44,8 @@ if not _descriptor._USE_C_DESCRIPTORS:
   _globals['_SUBMITEVENT']._serialized_end=452
   _globals['_HELDPOSITIONS']._serialized_start=454
   _globals['_HELDPOSITIONS']._serialized_end=506
-  _globals['_PHASEDONE']._serialized_start=508
-  _globals['_PHASEDONE']._serialized_end=633
-  _globals['_RUNTIMEREGISTERED']._serialized_start=635
-  _globals['_RUNTIMEREGISTERED']._serialized_end=674
-  _globals['_METRICSFAILED']._serialized_start=676
-  _globals['_METRICSFAILED']._serialized_end=724
+  _globals['_PHASEDONE']._serialized_start=509
+  _globals['_PHASEDONE']._serialized_end=652
+  _globals['_METRICSFAILED']._serialized_start=654
+  _globals['_METRICSFAILED']._serialized_end=702
 # @@protoc_insertion_point(module_scope)

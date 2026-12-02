@@ -35,12 +35,14 @@ No component reads another's objects or state: what one needs of another it is t
   event is dropped by its sequence number;
 * ``metrics.failed``: the metrics consumer says that it failed (``MetricsFailed``) and the controller, which subscribes,
   stops a simulated run after the book phase of the tick (live: an alert, the consumer replays from its position);
-* ``registry.runtime`` (key ``''``): the broker side says, in registration order, which runtimes it took in
-  (``RuntimeRegistered``); the controller reads it from the start of the log and expects a ``done`` from each in the
-  ``account`` and ``trade`` phases;
+* the broker's ``done`` of the ``book`` phase carries the registered strategy runtimes in registration order
+  (``PhaseDone.runtimes``): the controller drives ``book`` with only the broker expected, takes the runtime list from
+  that ``done``, and expects a ``done`` from each in the ``account`` and ``trade`` phases (no separate registry topic
+  or ``Start.EARLIEST`` replay);
 * the broker's ``done`` of the ``account`` phase carries what its book holds (``PhaseDone.held``, per calendar): the
   controller prices those positions at the next tick (read before the book writes of that tick, as the book was read
-  before this protocol).
+  before this protocol; a fresh run starts with an empty book, so tick 0 prices nothing — state recovery must supply
+  initial held positions in its startup handshake).
 
 What a message may rely on. A run must give the same result on any legal run of the bus: the messages of one
 ``(logical_ts, phase)`` from different producers may reach a reader in any order, and a reader may deliver in the order of
@@ -146,11 +148,6 @@ def stream_msg_id(strategy_id: str | None, sequence: int) -> str:
     return 'broker/book/{}/{}'.format('' if strategy_id is None else strategy_id, sequence)
 
 
-def registry_msg_id(process_id: str) -> str:
-    """The id of the registration of the runtime ``process_id``."""
-    return 'broker/registry/' + process_id
-
-
 def metrics_failed_msg_id(sequence: int) -> str:
     """The id of the failure report of the metrics consumer at event ``sequence`` of the stream."""
     return 'metrics/failed/{}'.format(sequence)
@@ -175,7 +172,6 @@ COPY_WINDOW = 64
 
 ORDERS_TOPIC = 'strategy.orders'
 BOOK_STREAM_TOPIC = 'book.stream'
-REGISTRY_TOPIC = 'registry.runtime'
 METRICS_FAILED_TOPIC = 'metrics.failed'
 
 CONTROLLER_ID = 'controller'
@@ -197,7 +193,6 @@ def message_types() -> dict[str, type]:
         phases_pb2.AccountEvent,
         phases_pb2.PhaseDone,
         phases_pb2.SubmitEvent,
-        phases_pb2.RuntimeRegistered,
         phases_pb2.MetricsFailed,
         book_pb2.BookEvent)}
 
@@ -300,11 +295,13 @@ def publish_done(
         batches: int = 0,
         error: str = '',
         held: Iterable[phases_pb2.HeldPositions] = (),
+        runtimes: Iterable[str] = (),
         *,
         answers: Envelope) -> None:
     """Says that ``participant`` finished its work of ``phase`` at ``logical_ts``, or failed (``error``). ``orders`` and
     ``batches`` are the number of orders, and of batches of orders, a runtime sent in the trade phase; ``held`` what the book
-    holds, which the broker says in its done of the account phase. ``answers`` is the
+    holds, which the broker says in its done of the account phase; ``runtimes`` the registered runtime ids in registration
+    order, which the broker says in its done of the book phase. ``answers`` is the
     event answered: the id of the done derives from its id, so a done published again (a retry) is the same message and the
     done of another event is not, and the done carries its step.
 
@@ -315,7 +312,13 @@ def publish_done(
             bus,
             phase.done_topic,
             phases_pb2.PhaseDone(
-                phase=phase.topic, participant=participant, orders=orders, batches=batches, error=error, held=held),
+                phase=phase.topic,
+                participant=participant,
+                orders=orders,
+                batches=batches,
+                error=error,
+                held=held,
+                runtimes=runtimes),
             msg_id=done_msg_id(participant, answers.msg_id),
             correlation_id=answers.correlation_id,
             type=message_type(phases_pb2.PhaseDone),
@@ -349,20 +352,18 @@ def report(
         phase: Phase,
         logical_ts: int,
         participant: str,
-        work: Callable[[], Iterable[phases_pb2.HeldPositions] | None],
+        work: Callable[[], None],
         log: logbook.Logger,
         *,
         answers: Envelope) -> None:
     """Runs ``work()`` and says done; a failure is reported (``fail``). If ``work`` fails because a message it needs to
-    publish could not be (``PhaseError``), that is the failure reported. What ``work`` returns (the broker's account
-    phase: what its book holds) goes into the done."""
+    publish could not be (``PhaseError``), that is the failure reported."""
     try:
-        held = work()
+        work()
     except Exception as e:
         fail(bus, phase, logical_ts, participant, e, log, answers=answers)
     else:
-        publish_done(bus, phase, logical_ts, participant, held=held or (), answers=answers)
-
+        publish_done(bus, phase, logical_ts, participant, answers=answers)
 
 class PhaseDriver(object):
     """The controller's side of the lock-step: publishes a phase event and checks the dones of the phase.

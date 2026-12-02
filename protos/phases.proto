@@ -46,13 +46,9 @@ message PhaseDone {
     string participant = 2;
     uint32 orders = 3;             // trade phase: the number of orders the runtime sent
     uint32 batches = 4;            // trade phase: the number of batches of orders it sent (a batch may be empty)
-    string error = 5;              // set when the participant failed in the phase
+    string error = 5;                 // set when the participant failed in the phase
     repeated HeldPositions held = 6;  // account phase, broker: what the book holds when the tick's writes are done
-}
-
-// registry.runtime: the broker side took a strategy's runtime into the run (in registration order)
-message RuntimeRegistered {
-    string process_id = 1;
+    repeated string runtimes = 7;     // book phase, broker: registered runtime process ids, in registration order
 }
 
 // metrics.failed: the metrics consumer of the book's stream failed and ignores the rest of it

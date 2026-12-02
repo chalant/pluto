@@ -392,20 +392,31 @@ class InMemoryPhaseDriverTests(unittest.TestCase):
         self.assertEqual([(r.orders, r.batches) for r in announced], [(1, 1)])
         self.assertLess(time.monotonic() - started, 5)
 
-
-    def test_done_of_returns_the_accepted_done_carrying_held_positions(self):
+    def test_done_of_returns_the_accepted_done_carrying_held_positions_and_runtimes(self):
         bus = InMemoryBus()
         held = [phases_pb2.HeldPositions(calendar_name='XNYS', sids=[1, 2])]
-        FakeParticipant(bus, 'broker', phases.ACCOUNT, work=lambda: held)
+        bus.subscribe(
+            phases.BOOK.topic,
+            lambda d: phases.publish_done(
+                bus, phases.BOOK, d.envelope.logical_ts, 'broker', runtimes=('zzz', 'aaa'), answers=d.envelope))
+        bus.subscribe(
+            phases.ACCOUNT.topic,
+            lambda d: phases.publish_done(
+                bus, phases.ACCOUNT, d.envelope.logical_ts, 'broker', held=held, answers=d.envelope))
         driver = phases.PhaseDriver(bus)
 
-        driver.drive(phases.ACCOUNT, phases_pb2.AccountEvent(clock=clock_event()), TS_NS, ('broker',))
+        driver.drive(phases.BOOK, clock_event(), TS_NS, ('broker',))
+        book_done = driver.done_of(phases.BOOK, 'broker')
+        self.assertIsNotNone(book_done)
+        self.assertEqual(list(book_done.runtimes), ['zzz', 'aaa'])
 
-        done = driver.done_of(phases.ACCOUNT, 'broker')
-        self.assertIsNotNone(done)
-        self.assertEqual([(h.calendar_name, list(h.sids)) for h in done.held], [('XNYS', [1, 2])])
+        driver.drive(phases.ACCOUNT, phases_pb2.AccountEvent(clock=clock_event()), TS_NS, ('broker',))
+        account_done = driver.done_of(phases.ACCOUNT, 'broker')
+        self.assertIsNotNone(account_done)
+        self.assertEqual([(h.calendar_name, list(h.sids)) for h in account_done.held], [('XNYS', [1, 2])])
         self.assertIsNone(driver.done_of(phases.ACCOUNT, 'other'))
-        self.assertIsNone(driver.done_of(phases.BOOK, 'broker'))
+        self.assertIsNone(driver.done_of(phases.SUBMIT, 'broker'))
+
 
 class CodecTests(unittest.TestCase):
     def test_every_message_survives_a_serialising_bus(self):
@@ -422,10 +433,10 @@ class CodecTests(unittest.TestCase):
             'AccountEvent': phases_pb2.AccountEvent(clock=clock_event()),
             'PhaseDone': phases_pb2.PhaseDone(
                 phase='phase.trade', participant='aaa', orders=3, error='e',
-                held=[phases_pb2.HeldPositions(calendar_name='XNYS', sids=[1, 2])]),
+                held=[phases_pb2.HeldPositions(calendar_name='XNYS', sids=[1, 2])],
+                runtimes=['zzz', 'aaa']),
             'SubmitEvent': phases_pb2.SubmitEvent(
                 clock=clock_event(), runtimes=[phases_pb2.RuntimeOrders(participant='aaa', orders=2, batches=1)]),
-            'RuntimeRegistered': phases_pb2.RuntimeRegistered(process_id='aaa'),
             'MetricsFailed': phases_pb2.MetricsFailed(sequence=7, error='ValueError: bad'),
             'BookEvent': book_pb2.BookEvent(
                 strategy_id='aaa', sequence=3, calendar_name='XNYS',

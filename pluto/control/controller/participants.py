@@ -61,6 +61,8 @@ class BrokerParticipant(object):
     def _publish_write(self, stream_event: events.StreamEvent) -> None:
         """A write of the book, as the broker service makes it: published on ``book.stream`` with the phase of the event
         being handled (book or submit), with the id its sequence number gives it."""
+        if self._writing is None:
+            raise RuntimeError('book write outside a phase handler')
         phase, envelope = self._writing
         message = wire.to_message(stream_event)
         strategy_id = stream_event.strategy_id
@@ -85,21 +87,29 @@ class BrokerParticipant(object):
 
         self._writing = (phases.BOOK, envelope)
         try:
-            phases.report(
-                self._bus,
-                phases.BOOK,
-                envelope.logical_ts,
-                phases.BROKER_ID,
-                lambda: self._book(envelope.payload),
-                log,
-                answers=envelope)
+            try:
+                runtimes = self._book(envelope.payload)
+            except Exception as e:
+                phases.fail(self._bus, phases.BOOK, envelope.logical_ts, phases.BROKER_ID, e, log, answers=envelope)
+            else:
+                phases.publish_done(
+                    self._bus,
+                    phases.BOOK,
+                    envelope.logical_ts,
+                    phases.BROKER_ID,
+                    runtimes=runtimes,
+                    answers=envelope)
         finally:
             self._writing = None
 
-    def _book(self, event) -> None:
+    def _book(self, event) -> tuple[str, ...]:
         """The writes of the book for one signal, in the order the controller made them. The book is brought up to
         date (``revalue``) where the metrics are read (by the consumer of the stream, from its own copy), and the stream
-        is told that it may read (``observe``): these are the last calls of the phase."""
+        is told that it may read (``observe``): these are the last calls of the phase. Returns the registered runtime
+        ids in registration order for the book done."""
+        if not event.HasField('signal'):
+            return tuple(self._manager.session_ids)
+
         broker = self._broker
         signal = event.signal
         calendar_name = signal.calendar_name
@@ -137,20 +147,26 @@ class BrokerParticipant(object):
             broker.revalue(calendar_name)
             broker.observe(calendar_name, evt, cts)
 
+        return tuple(self._manager.session_ids)
+
     def _on_account(self, delivery: Delivery) -> None:
         envelope = delivery.envelope
 
         if not self._handled.first(phases.step_of(envelope), envelope.msg_id):
             return  # a copy of the account event: the states are sent once
 
-        phases.report(
-            self._bus,
-            phases.ACCOUNT,
-            envelope.logical_ts,
-            phases.BROKER_ID,
-            lambda: self._account(envelope.payload, envelope.logical_ts, envelope),
-            log,
-            answers=envelope)
+        try:
+            held = self._account(envelope.payload, envelope.logical_ts, envelope)
+        except Exception as e:
+            phases.fail(self._bus, phases.ACCOUNT, envelope.logical_ts, phases.BROKER_ID, e, log, answers=envelope)
+        else:
+            phases.publish_done(
+                self._bus,
+                phases.ACCOUNT,
+                envelope.logical_ts,
+                phases.BROKER_ID,
+                held=held,
+                answers=envelope)
 
     def _account(self, event, logical_ts, envelope) -> list[phases_pb2.HeldPositions]:
         """The broker state of each strategy, in registration order: its fills (collected from the book's stream since

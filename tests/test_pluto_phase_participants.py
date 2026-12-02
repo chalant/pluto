@@ -217,6 +217,14 @@ class RunTests(unittest.TestCase):
 
         self.assertEqual(self.broker.calls[-1], ('submit', ['order-zzz', 'order-aaa', 'order-mmm']))
 
+    def test_tick_zero_with_no_signals_learns_registered_runtimes_from_book_done(self):
+        for process_id in ('zzz', 'aaa', 'mmm'):
+            self.add_process(process_id)
+
+        self.controller.clock_update(TS, clock_pb2.SESSION_START, [])
+
+        self.assertEqual(self.broker.calls, [('submit', ['order-zzz', 'order-aaa', 'order-mmm'])])
+
     def test_a_runtime_that_sends_no_batch_aborts_the_run(self):
         self.add_process('aaa').sends = False
 
@@ -312,10 +320,10 @@ class RunTests(unittest.TestCase):
         stub = in_memory.BrokerStub(None, 'aaa')
 
         for method, text in (
-                ('_stopped', r'Stopped: .*networked bus'),
-                ('_cancel_order', r'CancelOrder: .*relaying'),
-                ('_cancel_all_orders_for_asset', r'CancelAllOrdersForAsset: .*relaying'),
-                ('_execute_cancel_policy', r'ExecuteCancelPolicy: .*relays')):
+                ('Stopped', r'Stopped: .*networked bus'),
+                ('CancelOrder', r'CancelOrder: .*relaying'),
+                ('CancelAllOrdersForAsset', r'CancelAllOrdersForAsset: .*relaying'),
+                ('ExecuteCancelPolicy', r'ExecuteCancelPolicy: .*relays')):
             with self.subTest(method=method), self.assertRaisesRegex(NotImplementedError, text):
                 getattr(stub, method)(None, ())
 
