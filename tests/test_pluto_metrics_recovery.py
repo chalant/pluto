@@ -82,6 +82,7 @@ class _Run(object):
         self.manager.attach_market(market)
         self.manager.add_strategy(types.SimpleNamespace(process_id=process.process_id))
 
+        self.dropped = []  # consumers dropped by a crash, with the sequence they had reached
         self.metrics, self.tracker = self.build_metrics(Start.LATEST)
 
         behavior = simulation_behavior.SimulationControllerBehavior(stp.data_frequency)
@@ -99,8 +100,10 @@ class _Run(object):
         return metrics, tracker
 
     def crash_metrics(self):
-        """The consumer loses everything: a new one, with a new tracker, reads the stream from the start."""
+        """The consumer loses everything: a new one, with a new tracker, reads the stream from the start. The dropped one
+        is kept to check that it folds nothing more."""
         self.metrics.close()
+        self.dropped.append((self.metrics, self.metrics.replica.sequence))
         self.metrics, self.tracker = self.build_metrics(Start.EARLIEST)
 
     def frame(self, crash_after=()):
@@ -113,6 +116,8 @@ class _Run(object):
             ticks += 1
         test_utils._drain_metrics(self.bus, self.metrics, self.manager.broker.sequence, self.ctl.phase_timeout)
         self.metrics.raise_if_failed()
+        for metrics, sequence in self.dropped:
+            assert metrics.replica.sequence == sequence, 'a closed metrics consumer went on folding the stream'
         return self.tracker.frame(), ticks
 
     def close(self):
@@ -167,6 +172,22 @@ class MetricsRecoveryTests(_RunFrames, ZiplinePlutoFixture):
         metrics = metrics_consumer.StreamMetrics(pd.Timestamp('2008-01-02', tz='utc'), 1e6, tracker=None)
         with self.assertRaises(PositionTooOld):
             metrics.subscribe(bus, start=Start.EARLIEST)
+
+    def test_closed_components_handle_nothing(self):
+        """After `close()` (twice: it is idempotent) no component of the run handles anything: a message on every topic
+        the run used is delivered to nobody."""
+        bus = InMemoryBus()
+        self.addCleanup(bus.close)
+        run = _Run(self._pluto_tempdir, self._environ, 'buy_and_hold', bus)
+        run.frame()
+        topics = sorted({entry.topic for entry in bus.read_log()})
+        self.assertIn(phases.BOOK_STREAM_TOPIC, topics)
+        run.close()
+        run.close()
+        for n, topic in enumerate(topics):
+            bus.publish(topic, object(), type='probe', logical_ts=10 ** 18, producer_id='probe', msg_id='probe/{}'.format(n))
+        self.assertEqual(bus.run_until_idle(), 0)
+        self.assertEqual(bus.dead_letters(), ())
 
 
 @nats_support.needs_server

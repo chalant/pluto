@@ -125,6 +125,14 @@ class FaultBusReadLogTests(ReadLogContractMixin, unittest.TestCase):
             faults=FaultConfig(delay=0.4, max_delay=5),
         )
 
+    def test_held_messages_are_in_the_log_it_returns(self):
+        bus = SeededFaultBus(InMemoryBus(), seed=11, faults=FaultConfig(delay=1.0, max_delay=5))
+        self.addCleanup(bus.close)
+        for i in range(5):
+            bus.publish("t.one", {"i": i}, type="t", logical_ts=i, producer_id="p1", msg_id=f"m{i}")
+        self.assertGreater(bus.in_flight(), 0)
+        self.assertEqual(sorted(e.envelope.msg_id for e in bus.read_log()), [f"m{i}" for i in range(5)])
+
 
 @nats_support.needs_server
 class JetStreamReadLogTests(ReadLogContractMixin, unittest.TestCase):

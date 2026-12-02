@@ -77,7 +77,8 @@ class StreamMetrics(object):
         """Reads the stream of the book on ``bus`` and says on it if the consumer fails. ``start=Start.EARLIEST``
         rebuilds a consumer that lost its memory (a crash) from the whole stream: the fold and the observation points
         are the same, so the tracker ends with the same results. It needs the stream since the start of the run
-        (``PositionTooOld`` otherwise: a retention window or stream limits dropped its start)."""
+        (``PositionTooOld`` otherwise: a retention window or stream limits dropped its start), and the replay is bounded
+        by the bus's ``queue_capacity`` (``QueueFull`` beyond it; 100,000 messages by default)."""
         self.close()
         self._bus = bus
         self._subscription = bus.subscribe(phases.BOOK_STREAM_TOPIC, self._on_message, start=start)

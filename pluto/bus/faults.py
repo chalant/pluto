@@ -81,7 +81,8 @@ Rules of the wrapper:
 * `subscribe` is a barrier: everything held is first put into the inner bus's log (a message published before a
   subscription started is never delivered to it at `Start.LATEST`, as without faults). Every `Request` subscribes to
   its reply topic, so every request is a barrier too, and the delays of earlier publishes end there; with the inner
-  bus full the barrier can raise `QueueFull` where the bare inner bus would not.
+  bus full the barrier can raise `QueueFull` where the bare inner bus would not. `read_log` is a barrier too: the log
+  it returns holds everything published so far, held messages included.
 * `step` and `run_until_idle` first release what is due, and when the inner bus is idle they skip ahead in time to
   what is held, so a delayed message is always eventually delivered and "idle" means nothing is pending anywhere.
   Then nothing can arrive after `run_until_idle` returned, so `networked` is that of the inner bus (False over
@@ -120,7 +121,6 @@ from pluto.bus.api import (
     BusError,
     DeadLetter,
     Delivery,
-    Envelope,
     Handler,
     LogEntry,
     Position,

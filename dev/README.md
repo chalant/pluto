@@ -135,7 +135,8 @@ and its own recorded stream, market data is never replayed; only these pieces ar
   instance can be dropped.
 - The metrics consumer is a fold of `book.stream`: a consumer that lost its memory is rebuilt with a new tracker and
   `StreamMetrics.subscribe(bus, start=Start.EARLIEST)`, which folds the stream from the start (copies dropped by
-  sequence) and gives the frame of a run without the crash (`tests/test_pluto_metrics_recovery.py`).
+  sequence) and gives the frame of a run without the crash (`tests/test_pluto_metrics_recovery.py`). The replay is bounded
+  by the bus's `queue_capacity` (100,000 messages by default, `QueueFull` beyond it; `LogBus(queue_capacity=...)`).
 
 ## Strategy scripts (interim convention)
 

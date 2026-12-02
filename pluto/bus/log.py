@@ -29,8 +29,10 @@ What differs from the in-memory bus (and from the interface's first draft, `plut
   the read-back of a message the stream already dropped is a `BusError`, not a silent loss. A bus that attaches late to a very
   long stream reads all of it before its first call returns, and the `Log` bounds that read (`JetStreamLog`: its `timeout`, 30 s
   by default, for the whole read), so a history too long for it is a `BusError`, not a slow start.
-* Not here: the in-memory bus's `QueueFull` (a rule of the in-memory bus, `pluto.bus.__init__` S12); groups are in-process
-  only (the members of a group share one reader); the payload is `bytes` (wrap the bus in `SerializingBus`).
+* Not here: the in-memory bus's `QueueFull` on publish (a rule of the in-memory bus, `pluto.bus.__init__` S12); a
+  subscription that replays (`Start.EARLIEST` or a position) is still bounded by `queue_capacity` (`QueueFull` beyond
+  it); groups are in-process only (the members of a group share one reader); the payload is `bytes` (wrap the bus in
+  `SerializingBus`).
 
 `LogBus` subclasses `InMemoryBus` and uses its dispatch state (`_logs`, `_routes`, `_enqueue`, `_drop_stale`,
 `_current`...): change them together.
@@ -85,8 +87,10 @@ def decode(topic: str, data: bytes) -> Envelope:
 class LogBus(InMemoryBus):
     """The bus over a `Log`; see the module docstring."""
 
-    def __init__(self, log: Log, *, max_attempts: int = 3, retention: Retention | None = None) -> None:
-        super().__init__(max_attempts=max_attempts, retention=retention)
+    def __init__(
+        self, log: Log, *, max_attempts: int = 3, retention: Retention | None = None, queue_capacity: int = 100_000
+    ) -> None:
+        super().__init__(max_attempts=max_attempts, retention=retention, queue_capacity=queue_capacity)
         self._log = log
         self._tokens: dict[str, list[int]] = {}  # per topic: the log position of each retained message
         self._floors: dict[str, int] = {}  # per topic: the lowest position still replayable after a trim
