@@ -198,8 +198,9 @@ class StrategyManager(object):
 
     def add_strategy(self, process):
         """Takes the strategy of ``process`` (anything with a ``process_id``) into the run: the broker's ``done`` of
-        the book phase tells the controller the registered runtimes in registration order. The runtime answers on the
-        bus by itself (it is built by whoever runs the strategy, from the bus)."""
+        the book phase tells the controller the registered runtimes in registration order. All strategies must be
+        registered before tick 0 (mid-run registration is not supported). The runtime answers on the bus by itself
+        (it is built by whoever runs the strategy, from the bus)."""
         process_id = process.process_id
 
         self._service.set_strategy(process_id)

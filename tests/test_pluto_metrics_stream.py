@@ -21,7 +21,8 @@ import pandas as pd
 
 from pluto import examples
 from pluto.broker_service import events, service, stream
-from pluto.bus import InMemoryBus
+from pluto.bus import DeadLetter, Envelope, InMemoryBus
+from pluto.control import phases
 from pluto.finance.metrics import consumer as metrics_consumer
 from pluto.test_utils import test_utils
 
@@ -382,17 +383,18 @@ class _FailedConsumer(metrics_consumer.StreamMetrics):
 
 
 class HarnessTests(unittest.TestCase):
-    def _run(self, consumer_class, *, broker_sequence=0):
+    def _run(self, consumer_class, *, broker_sequence=0, bus=None, phase_timeout=None):
         manager = types.SimpleNamespace(
-            bus=InMemoryBus(),
+            bus=InMemoryBus() if bus is None else bus,
             broker=types.SimpleNamespace(sequence=broker_sequence),
             attach_market=lambda market: None)
         # a loop without ticks: the controller is never driven, so nothing but the check after the loop can raise
         loop = types.SimpleNamespace(start=lambda process: iter(()), start_dt=START)
         benchmark_source = types.SimpleNamespace(daily_returns_series=pd.Series([0.0, 0.0]))
+        ctl_stub = None if phase_timeout is None else types.SimpleNamespace(phase_timeout=phase_timeout)
 
         with mock.patch.object(metrics_consumer, 'StreamMetrics', consumer_class), \
-                mock.patch.object(test_utils.controller, 'Controller', lambda *args: None):
+                mock.patch.object(test_utils.controller, 'Controller', lambda *args: ctl_stub):
             return test_utils.StrategyTester(None, None, 'strategy', manager).run(
                 loop, benchmark_source, [START, DT], None, None, CAPITAL, None)
 
@@ -401,11 +403,41 @@ class HarnessTests(unittest.TestCase):
         with self.assertRaisesRegex(metrics_consumer.MetricsError, 'failed at event 9 .*ValueError: the fold failed'):
             self._run(_FailedConsumer)
 
-    def test_an_incomplete_metrics_stream_at_run_end_raises_metrics_error(self):
+    def test_an_incomplete_metrics_stream_on_non_networked_bus_raises_metrics_error(self):
         with self.assertRaisesRegex(
                 metrics_consumer.MetricsError,
-                r'stopped at event 0 of the stream of the book \(expected 5\)'):
+                r'stopped at event 0 of the stream of the book \(expected 5\) \(bus is not networked'):
             self._run(metrics_consumer.StreamMetrics, broker_sequence=5)
+
+    def test_an_incomplete_metrics_stream_times_out_within_phase_timeout(self):
+        class SilentNetworkedBus(InMemoryBus):
+            @property
+            def networked(self):
+                return True
+
+            def poll(self, timeout=0.0):
+                return False
+
+        with self.assertRaisesRegex(
+                metrics_consumer.MetricsError,
+                r'stopped at event 0 of the stream of the book \(expected 5\) \(timed out within 0\.05 s\)'):
+            self._run(metrics_consumer.StreamMetrics, broker_sequence=5, bus=SilentNetworkedBus(), phase_timeout=0.05)
+
+    def test_a_dead_lettered_book_stream_entry_fails_drain_at_once(self):
+        class DeadLetterNetworkedBus(InMemoryBus):
+            @property
+            def networked(self):
+                return True
+
+            def dead_letters(self):
+                env = Envelope('broker/book/s/1', phases.BOOK_STREAM_TOPIC, 's', 'BookEvent', 0, 1, 'broker', 10)
+                return (DeadLetter(env, 1, 3, 'RuntimeError', 'boom'),)
+
+        with self.assertRaisesRegex(
+                metrics_consumer.MetricsError,
+                r'stopped at event 0 of the stream of the book \(expected 5\) \(dead-lettered on book\.stream after 3 attempts: RuntimeError: boom\)'):
+            self._run(
+                metrics_consumer.StreamMetrics, broker_sequence=5, bus=DeadLetterNetworkedBus(), phase_timeout=60.0)
 
     def test_a_run_without_error_returns_the_tracker(self):
         self.assertIsInstance(self._run(metrics_consumer.StreamMetrics), test_utils.TestMetricsTracker)

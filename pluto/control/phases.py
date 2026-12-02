@@ -34,7 +34,9 @@ No component reads another's objects or state: what one needs of another it is t
   the phase that made the write (book or submit). The metrics consumer folds it into its own copy of the book. A copy of an
   event is dropped by its sequence number;
 * ``metrics.failed``: the metrics consumer says that it failed (``MetricsFailed``) and the controller, which subscribes,
-  stops a simulated run after the book phase of the tick (live: an alert, the consumer replays from its position);
+  stops a simulated run after the book phase of the tick when the consumer runs in the same process on an undelayed bus,
+  or on the first tick after ``metrics.failed`` is read otherwise (live: an alert, the consumer replays from its
+  position);
 * the broker's ``done`` of the ``book`` phase carries the registered strategy runtimes in registration order
   (``PhaseDone.runtimes``): the controller drives ``book`` with only the broker expected, takes the runtime list from
   that ``done``, and expects a ``done`` from each in the ``account`` and ``trade`` phases (no separate registry topic
@@ -394,6 +396,11 @@ class PhaseDriver(object):
 
         bus.subscribe(DONES, self._on_done)
         bus.subscribe(ORDERS_TOPIC, self._on_orders, rank=1)
+
+    @property
+    def timeout(self) -> float | None:
+        """Deadline in seconds for networked phase waits (``None``: no deadline)."""
+        return self._timeout
 
     def _on_done(self, delivery: Delivery) -> None:
         """Collects a done, once. A done is the same message however often it is delivered or published (its id derives

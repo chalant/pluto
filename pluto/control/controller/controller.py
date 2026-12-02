@@ -17,9 +17,9 @@ class Controller(object):
     stream the metrics are computed from), the strategies' runtimes trade.
 
     It is built from the bus and the behavior (the data side of the controller) only, and it holds nothing of the other
-    components: the runtimes it expects come in the broker's ``done`` of the book phase, what the book holds comes in
-    the broker's ``done`` of the account phase, and a failure of the metrics consumer is a message
-    (``metrics.failed``)."""
+    components: the runtimes it expects come in the broker's ``done`` of the book phase (strategies register before
+    tick 0; mid-run registration is not supported), what the book holds comes in the broker's ``done`` of the account
+    phase, and a failure of the metrics consumer is a message (``metrics.failed``)."""
 
     def __init__(
             self,
@@ -50,6 +50,11 @@ class Controller(object):
 
         bus.subscribe(phases.METRICS_FAILED_TOPIC, self._on_metrics_failed)
         self._driver = phases.PhaseDriver(bus, timeout=phase_timeout)
+
+    @property
+    def phase_timeout(self) -> float | None:
+        """The phase timeout configured on this controller's driver (``None``: no deadline)."""
+        return self._driver.timeout
 
     def _on_metrics_failed(self, delivery: Delivery) -> None:
         if self._metrics_failure is None:
@@ -105,14 +110,14 @@ class Controller(object):
                 (phases.BROKER_ID,),
                 key=calendar_name)
 
+        # strategies register before tick 0 (mid-run registration is not supported); if tick 0 has no calendar signals
+        # (e.g. a holiday on the 24/7 clock), query the broker once with a signal-less book event so the registered
+        # runtimes are known before the first account phase
         if signals:
             self._runtimes = tuple(driver.done_of(phases.BOOK, phases.BROKER_ID).runtimes)
         elif self._runtimes is None:
-            # tick 0 can have no calendar signals (e.g. a holiday on the 24/7 clock): query the broker once with a
-            # signal-less book event so the registered runtimes are known before the first account phase
             driver.drive(phases.BOOK, phases_pb2.SignalEvent(timestamp=stamp), ts_ns, (phases.BROKER_ID,))
             self._runtimes = tuple(driver.done_of(phases.BOOK, phases.BROKER_ID).runtimes)
-
         # the metrics consumer reads the stream of the book as it is written: if it failed, it said so on the bus, and
         # its failure never interrupted a write of the book, which is complete here. Contract: when the metrics
         # consumer runs in the same process on an undelayed bus, a simulated run stops on the exact tick of the
