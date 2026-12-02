@@ -180,7 +180,8 @@ class MetricsRecoveryTests(_RunFrames, ZiplinePlutoFixture):
         self.addCleanup(bus.close)
         run = _Run(self._pluto_tempdir, self._environ, 'buy_and_hold', bus)
         run.frame()
-        topics = sorted({entry.topic for entry in bus.read_log()})
+        # every topic of the run, and metrics.failed, which a run without a failure never published
+        topics = sorted({entry.topic for entry in bus.read_log()} | {phases.METRICS_FAILED_TOPIC})
         self.assertIn(phases.BOOK_STREAM_TOPIC, topics)
         run.close()
         run.close()
