@@ -60,24 +60,27 @@ as a protobuf `BookEvent` (`protos/book.proto`, `pluto/broker_service/wire.py`).
 (`pluto/finance/metrics/consumer.py`) subscribes to `book.stream` on the bus, folds the stream into its own copy (`Replica`)
 and, at each `Observed` event (SESSION_START, MINUTE_END, SESSION_END), calls its tracker with that copy's ledger (the
 harness's tracker is `test_utils.TestMetricsTracker`). A failure of the tracker never interrupts a write of the book: it is
-recorded in `consumer.error`, published on `metrics.failed` (`MetricsFailed`), and the controller—which subscribes to
-`metrics.failed`—checks it after the book phase of each tick: a simulated run stops there with a `MetricsError`. (Target in
-live, not implemented: trading continues, an alert is raised, the consumer restarts and replays from its last position.)
+logged with its traceback, recorded in `consumer.error`, and published on `metrics.failed` (`MetricsFailed`). The
+controller—which subscribes to `metrics.failed`—checks it after the book phase of each tick: when the metrics consumer runs in
+the same process on an undelayed bus, a simulated run stops on the exact tick of the failure with a `MetricsError`; otherwise
+(delayed delivery or another process) it stops on the first tick after `metrics.failed` is read. At run end, the harness
+(`StrategyTester.run`) polls the bus until `metrics.replica.sequence` reaches the broker's final stream sequence (or the
+consumer failed), bounded by `phases.DEFAULT_TIMEOUT`, before reading `tracker.frame()`. (Target in live, not implemented:
+trading continues, an alert is raised, the consumer restarts and replays from its last position.)
 
 | phase (rank) | topic | published | subscribers | `done` |
 |---|---|---|---|---|
-| book (10) | `phase.book` | per signal (`SignalEvent`: calendar time, event, last sale prices) | broker: sync prices, match, dividends and splits, expiries, `revalue` where the metrics are read, then `observe` (the stream says that a reader may read); each write published on `book.stream` | broker |
+| book (10) | `phase.book` | per signal (`SignalEvent`: calendar time, event, last sale prices; or signal-less once at tick 0 if tick 0 has no calendar signals) | broker: sync prices, match, dividends and splits, expiries, `revalue` where the metrics are read, then `observe` (the stream says that a reader may read); each write published on `book.stream` | broker (carries `PhaseDone.runtimes`: registered runtime ids in registration order) |
 | account (30) | `phase.account` (`AccountEvent`) | per tick | broker: sends each strategy its `BrokerState` (fills, last sale prices) on `strategy.account.<process id>`; the runtime applies it | broker (carries `PhaseDone.held`: the sids held per calendar for next tick's pricing), each runtime |
 | trade (40) | `phase.trade` (`ClockEvent`) | per tick | the strategies' runtimes run the clock event and send their `OrderBatch` on `strategy.orders` (key: process id), taken by the strategy manager | each runtime: the number of orders and of batches it sent; the broker side checks both against what it received, per strategy, in the submit phase |
 | submit (50) | `phase.submit` (`SubmitEvent`) | per tick | broker: submits the orders of the tick to the book (writes published on `book.stream`), starts the next tick | broker |
 
-Besides the phases, three non-phase topics eliminate direct cross-component calls:
+Besides the phases, two non-phase topics eliminate direct cross-component calls:
 
 | topic | payload | key | producer | subscribers | purpose |
 |---|---|---|---|---|---|
 | `book.stream` | `BookEvent` (`protos/book.proto`) | strategy id (or `''`) | broker (`BrokerParticipant`) | metrics (`StreamMetrics`) | every write of the book, with its sequence number (id `broker/book/<strategy>/<seq>`, phase rank of book or submit); copies dropped by sequence number |
-| `metrics.failed` | `MetricsFailed` (`protos/phases.proto`) | `''` | metrics (`StreamMetrics`) | controller (`Controller`) | reports a tracker/fold failure (id `metrics/failed/<seq>`, phase rank + 1); stops a simulated run after the tick's book phase |
-| `registry.runtime` | `RuntimeRegistered` (`protos/phases.proto`) | `''` | broker (`StrategyManager.add_strategy`) | controller (`Controller`, `Start.EARLIEST`) | announces registered strategy runtime ids in registration order (id `broker/registry/<process_id>`) |
+| `metrics.failed` | `MetricsFailed` (`protos/phases.proto`) | `''` | metrics (`StreamMetrics`) | controller (`Controller`) | reports a tracker/fold failure (id `metrics/failed/<seq>`, phase rank + 1); stops a simulated run on the exact tick in-process when undelayed, or on the first tick after it is read |
 
 Messages carry `logical_ts` = the clock time of the tick in nanoseconds and `phase` = the rank; a `done` (`PhaseDone`, on the
 topic `phase.done.<phase>`; the controller listens to `phase.done.>`, a participant only to the phases it needs) has the rank
@@ -96,10 +99,11 @@ phase ends when every expected `done` is in the log, not when the local bus is i
 of its own, `Controller(phase_timeout=...)`, that names the participant that did not answer); `publish` does not wait for the
 broker; the result of a run in one process is the in-memory result, exact (`tests/test_pluto_jetstream_run.py`). Components in
 other processes are not launched yet, though no component holds a direct Python reference to another anymore: `Controller(bus,
-behavior)` takes only the bus and its behavior; `StrategyManager` builds its own `BrokerParticipant` and publishes
-`registry.runtime`; `InMemoryControllableStub` takes only the bus (or reads `.bus`) and builds its own `RuntimeEndpoint` at
-`Run`; `in_memory.BrokerStub` holds only its `RuntimeEndpoint` and fails cancel/stop calls locally with `NotImplementedError`;
-and `StreamMetrics` subscribes to `book.stream` on the bus (`tests/test_pluto_direct_calls.py`).
+behavior)` takes only the bus and its behavior (learning registered runtimes from the broker's `book` done and held positions
+from its `account` done); `StrategyManager` builds its own `BrokerParticipant`; `InMemoryControllableStub` takes a `Bus` (with
+a validated `.bus` compatibility bridge solely for the protected `tests/test_pluto_examples.py` harness) and builds its own
+`RuntimeEndpoint` at `Run`; `in_memory.BrokerStub` holds only its `RuntimeEndpoint` and fails cancel/stop calls locally with
+`NotImplementedError`; and `StreamMetrics` subscribes to `book.stream` on the bus (`tests/test_pluto_direct_calls.py`).
 
 The in-process runtime runs its clock event synchronously (`running_behavior.Blocking`): its batch of orders is on the bus when
 its handler returns, and the `done` of the trade phase says how many orders it sent. A `NonBlocking` runtime would publish from
