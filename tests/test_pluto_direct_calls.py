@@ -112,11 +112,12 @@ def _order(asset, *, with_optionals=False, amount=None, filled=None, id_suffix=N
         order.broker_order_id = 42
     return order
 
-class _ComponentBus(Bus):
+class _ComponentBus(object):
     """Per-component facade over a ``Bus`` exposing only the public ``Bus`` interface.
 
     Each component gets its own ``_ComponentBus`` instance so no component shares a bus object directly with another
-    or can inspect another component's subscriptions; the reachability check stops at these facades.
+    or can inspect another component's subscriptions; the reachability check stops at these facades. Does not subclass
+    ``Bus`` directly so ``isinstance(..., Bus)`` verifies structural conformance to the protocol.
     """
 
     def __init__(self, inner: Bus):
@@ -132,11 +133,17 @@ class _ComponentBus(Bus):
     def subscribe(self, topic_or_pattern, handler, *, group=None, start=None, rank=0):
         return self._inner.subscribe(topic_or_pattern, handler, group=group, start=start, rank=rank)
 
+    def ack(self, delivery) -> None:
+        self._inner.ack(delivery)
+
+    def nack(self, delivery) -> None:
+        self._inner.nack(delivery)
+
     def step(self) -> bool:
         return self._inner.step()
 
-    def run_until_idle(self) -> int:
-        return self._inner.run_until_idle()
+    def run_until_idle(self, max_deliveries: int | None = None) -> int:
+        return self._inner.run_until_idle(max_deliveries)
 
     def poll(self, timeout: float = 0.0) -> bool:
         return self._inner.poll(timeout)
@@ -155,7 +162,6 @@ class _ComponentBus(Bus):
 
     def close(self) -> None:
         self._inner.close()
-
 
 def _reachable(roots, stop_at):
     """Object ids transitively reachable from ``roots``, stopping at ``stop_at`` objects, types and modules.

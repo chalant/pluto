@@ -208,11 +208,21 @@ class FaultRunTests(ZiplinePlutoFixture):
         baseline = self.baseline('buy_and_hold')
 
         class DelayBookStreamBus(SeededFaultBus):
-            """Delays only ``book.stream`` (simulating a lagging metrics consumer while phases complete immediately)."""
+            """Delays only ``book.stream`` (simulating a lagging metrics consumer while phases complete immediately),
+            keeping per-producer ``seq`` monotone across all topics on the inner bus."""
 
             def publish(self, topic, payload, **kwargs):
                 if topic != phases.BOOK_STREAM_TOPIC:
-                    return self._inner.publish(topic, payload, **kwargs)
+                    producer_id = kwargs['producer_id']
+                    seq = kwargs.get('seq')
+                    assigned = self._seq.get(producer_id, 0) + 1 if seq is None else seq
+                    if seq is None:
+                        kwargs = dict(kwargs, seq=assigned)
+                    receipt = self._inner.publish(topic, payload, **kwargs)
+                    self._logged(topic, receipt)
+                    if seq is None:
+                        self._seq[producer_id] = assigned
+                    return receipt
                 return super().publish(topic, payload, **kwargs)
 
         for seed in (1, 2, 3):
