@@ -1,28 +1,37 @@
 """A consumer of the event stream of a book that computes metrics from it.
 
-``StreamMetrics`` is a subscriber of the broker service (``broker.subscribe(consumer)``): it folds every event into
-its own copy of the book (``stream.Replica``) and, at each observation point (``events.Observed``: the book is
-complete for a SESSION_START, MINUTE_END or SESSION_END signal), calls the tracker with the ledger of that copy.
+``StreamMetrics`` reads the stream the broker service publishes on the bus (``book.stream``, ``consumer.subscribe(bus)``;
+the events are protobuf messages, ``pluto.broker_service.wire``): it folds every event into its own copy of the book
+(``stream.Replica``) and, at each observation point (``events.Observed``: the book is complete for a SESSION_START,
+MINUTE_END or SESSION_END signal), calls the tracker with the ledger of that copy. It is built from its own inputs (the
+start and the capital of the book, the tracker) and the bus: it holds nothing of the broker service.
 
 The copy is written by the fold only and read at observation points only: the portfolio is revalued lazily and each
 revaluation compounds returns and pnl, so where the copy revalues (``events.Revalued``, replayed by the fold) and
 where it is read is part of the result; a reader that reads at other points changes the last digits.
 
-A failure of the tracker (or of the fold) must not reach the book's write that published the event: it is recorded in
-``error`` (with ``error_sequence``, the sequence number of the event being handled) and the consumer ignores the
-events that follow, since its copy of the book is no longer known to be right. What a run does with it is the run's
-policy: a simulated run stops (the controller calls ``raise_if_failed`` after the book phase of each tick).
+A failure of the tracker (or of the fold) never reaches the book's write that published the event: it is recorded in
+``error`` (with ``error_sequence``, the sequence number of the event being handled), said on the bus
+(``metrics.failed``) and the consumer ignores the events that follow, since its copy of the book is no longer known to be
+right. What a run does with it is the run's policy: a simulated run stops (the controller, which listens to
+``metrics.failed``, raises ``MetricsError`` after the book phase of the tick).
 """
+import logbook
 from typing import Protocol
 
 import pandas as pd
 
-from pluto.broker_service import events, stream
+from pluto.broker_service import events, stream, wire
+from pluto.bus import Bus, Delivery
+from pluto.control import phases
 
+from protos import phases_pb2
 from protos.clock_pb2 import (
     MINUTE_END,
     SESSION_END,
     SESSION_START)
+
+log = logbook.Logger('StreamMetrics')
 
 
 class MetricsError(RuntimeError):
@@ -54,8 +63,56 @@ class StreamMetrics(object):
         self._replica = stream.Replica(start_dt, capital)
         self._tracker = tracker
 
+        self._bus = None
+        self._handling = None  # the envelope being handled: the failure is published with its time and step
+
         self.error = None
         self.error_sequence = None
+
+    def subscribe(self, bus: Bus) -> None:
+        """Reads the stream of the book on ``bus`` (from now on) and says on it if the consumer fails."""
+        self._bus = bus
+        bus.subscribe(phases.BOOK_STREAM_TOPIC, self._on_message)
+
+    def _on_message(self, delivery: Delivery) -> None:
+        envelope = delivery.envelope
+
+        if self.error is not None or envelope.payload.sequence <= self._replica.sequence:
+            return  # failed already, or delivered again (at-least-once): folded, and its observation point read
+
+        self._handling = envelope
+
+        try:
+            self(wire.from_message(envelope.payload))
+        except Exception as e:  # a message that cannot be read: the copy of the book cannot go on
+            self._fail(e, envelope.payload.sequence)
+        finally:
+            self._handling = None
+
+    def _fail(self, error: Exception, sequence: int) -> None:
+        self.error = error
+        self.error_sequence = sequence
+
+        envelope = self._handling
+
+        if self._bus is None or envelope is None:
+            return
+
+        try:
+            phases.publish_with_retry(
+                self._bus,
+                phases.METRICS_FAILED_TOPIC,
+                phases_pb2.MetricsFailed(sequence=sequence, error='{}: {}'.format(type(error).__name__, error)),
+                msg_id=phases.metrics_failed_msg_id(sequence),
+                correlation_id=envelope.correlation_id,
+                type=phases.message_type(phases_pb2.MetricsFailed),
+                logical_ts=envelope.logical_ts,
+                producer_id=phases.METRICS_ID,
+                phase=envelope.phase + phases.DONE_AFTER,
+                key='')
+        except phases.PhaseError as e:
+            # nobody is told: the run's harness reads ``error`` at its end
+            log.error('the metrics consumer failed at event {} and could not say so: {}', sequence, e)
 
     @property
     def replica(self) -> stream.Replica:
@@ -88,8 +145,7 @@ class StreamMetrics(object):
             if isinstance(event, events.Observed):
                 self._observe(stream_event.calendar_name, event)
         except Exception as e:
-            self.error = e
-            self.error_sequence = stream_event.sequence
+            self._fail(e, stream_event.sequence)
 
     def _observe(self, calendar_name: str, observed: events.Observed) -> None:
         tracker = self._tracker

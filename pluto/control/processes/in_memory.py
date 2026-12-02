@@ -5,6 +5,8 @@ from pluto.control.controllable.utils import factory
 from pluto.control.controllable import simulation_controllable
 from pluto.control.controllable import live_controllable
 from pluto.control.controllable import stub
+from pluto.control.processes import endpoint
+from pluto.utils import stream
 
 from protos import broker_pb2
 
@@ -38,51 +40,57 @@ def _unchunk(request_iterator):
 
 
 class BrokerStub(broker_stub.BrokerStub):
-    def __init__(self, servicer, session_id):
+    def __init__(self, endpoint_, session_id):
         '''
 
         Parameters
         ----------
-        servicer: pluto.control.controller.process_manager.StrategyManager
+        endpoint_: pluto.control.processes.endpoint.RuntimeEndpoint
+            The runtime's own endpoint on the bus of the run: the orders of the runtime go onto the bus through it, and it
+            counts them for its done. The stub holds nothing of the controller or of the broker side.
         '''
-        # the orders of the runtime go onto the bus of the run through its endpoint
-        # (pluto.control.processes.endpoint.RuntimeEndpoint), which counts them for its done
-        self._servicer = servicer
+        self._endpoint = endpoint_
         self._session_id = session_id
 
     def _execute_cancel_policy(self, request, metadata):
-        return self._servicer.ExecuteCancelPolicy(
-            request,
-            FakeContext(metadata))
+        raise NotImplementedError(
+            'ExecuteCancelPolicy: not implemented; the strategy executes its cancel'
+            ' policy and relays the cancelled orders')
 
     def _place_orders(self, request_iterator, metadata):
         batch = broker_pb2.OrderBatch()
         batch.ParseFromString(_unchunk(request_iterator))
 
-        self._servicer.runtime(self._session_id).send_orders(batch)
+        self._endpoint.send_orders(batch)
 
     def _cancel_all_orders_for_asset(self, request, metadata):
-        return self._servicer.CancelAllOrdersForAsset(
-            request,
-            FakeContext(metadata))
+        raise NotImplementedError(
+            'CancelAllOrdersForAsset: not implemented; strategies cancel by relaying'
+            ' cancelled orders with their next batch (BrokerService.submit)')
 
     def _cancel_order(self, request, metadata):
-        return self._servicer.CancelOrder(
-            request,
-            FakeContext(metadata))
+        raise NotImplementedError(
+            'CancelOrder: not implemented; strategies cancel by relaying'
+            ' cancelled orders with their next batch (BrokerService.submit)')
 
     def _stopped(self, request, metadata):
-        return self._servicer.Stopped(
-            request,
-            FakeContext(metadata))
+        raise NotImplementedError(
+            'Stopped: not implemented; a runtime in this process that runs its clock event synchronously'
+            ' (running_behavior.Blocking) answers the phases, and a runtime in another process needs the networked bus')
 
 
 class InMemoryControllableFactory(factory.ControllableFactory):
-    def __init__(self, broker):
-        self._broker = broker
+    def __init__(self, endpoint_for):
+        """
+        Parameters
+        ----------
+        endpoint_for: callable
+            ``endpoint_for(process_id)``: the runtime's own endpoint on the bus.
+        """
+        self._endpoint_for = endpoint_for
 
     def _create_broker(self, session_id):
-        return BrokerStub(self._broker, session_id)
+        return BrokerStub(self._endpoint_for(session_id), session_id)
 
     def _create_controllable(self, params):
         if params.mode == 'backtesting':
@@ -92,16 +100,40 @@ class InMemoryControllableFactory(factory.ControllableFactory):
         else:
             raise ValueError('Mode: {} not supported'.format(params.mode))
 
-# todo: perform handle some stuff this side... like updating broker etc.
-
 
 class InMemoryControllableStub(stub.ControllableStub):
-    def __init__(self, directory, mode, broker, running_behavior):
+    def __init__(self, directory, mode, bus, running_behavior):
+        """
+        Parameters
+        ----------
+        bus: pluto.bus.Bus
+            The bus of the run, the runtime's only link to the controller and the broker side. The in-process wiring may
+            give any object that has it as ``.bus`` (the harness gives the strategy manager): only ``.bus`` is read.
+        """
+        self._bus = getattr(bus, 'bus', bus)
+        self._endpoints = {}
         self._servicer = server.ControllableService(
             directory,
-            InMemoryControllableFactory(broker),
+            InMemoryControllableFactory(self._endpoint_for),
             mode,
             running_behavior)
+
+    def _endpoint_for(self, process_id):
+        """The runtime's endpoint on the bus, built when the runtime starts (``Run``): it answers the phases with this
+        runtime's own clock event and account update."""
+        found = self._endpoints.get(process_id)
+
+        if found is None:
+            found = self._endpoints[process_id] = endpoint.RuntimeEndpoint(
+                self._bus, process_id, self._run_clock_event, self._run_account_update)
+
+        return found
+
+    def _run_clock_event(self, event):
+        self.ClockUpdate(event, ())
+
+    def _run_account_update(self, broker_state):
+        self.UpdateAccount(stream.chunk_bytes(broker_state.SerializeToString()), ())
 
     def _run(self, request, metadata):
         return self._servicer.Run(request, FakeContext(metadata))

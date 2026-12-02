@@ -10,7 +10,6 @@ import structs
 from google.protobuf import empty_pb2 as emp
 
 from pluto.coms.utils import conversions
-from pluto.utils import stream
 
 from pluto.interface.utils import paths
 from pluto.interface.utils.service_access import _framework_id
@@ -60,14 +59,6 @@ class StrategyStub(object):
 
     def parameter_update(self, params):
         return self._controllable.ParameterUpdate(params, ())
-
-    def clock_event(self, event):
-        """Runs a clock event (``clock_pb2.ClockEvent``) on the controllable."""
-        return self._controllable.ClockUpdate(event, ())
-
-    def account_update(self, broker_state):
-        return self._controllable.UpdateAccount(
-            stream.chunk_bytes((broker_state.SerializeToString())), ())
 
     def stop(self):
         # upon receiving the stop message, the controllable will

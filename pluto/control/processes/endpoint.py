@@ -8,29 +8,41 @@ trade phase when the clock event has run and its batch of orders is published: t
 of batches it sent, which the broker side checks against what it received. A runtime that sent no batch says so in its
 done (the controllable always sends one, empty when nothing was ordered or when it has ended).
 
-The runtime itself (``StrategyStub``, the controllable behind it) is not aware of the bus. In a deployment where the runtime
-is another process it is this object, built there, that subscribes.
+It is built by the runtime's own side from the bus, the runtime's id and the two calls into the runtime itself (the
+clock event and the broker state): it holds nothing of the controller or of the broker side, and everything it
+exchanges with them is a message. The runtime itself (the controllable behind it) is not aware of the bus.
 """
+from collections.abc import Callable
+
 import logbook
 
 from pluto.bus import Bus, Delivery
 from pluto.control import phases
 
-from protos import broker_pb2
+from protos import broker_pb2, clock_pb2
 
 log = logbook.Logger('RuntimeEndpoint')
 
 
 class RuntimeEndpoint(object):
-    def __init__(self, bus: Bus, process):
+    def __init__(
+            self,
+            bus: Bus,
+            process_id: str,
+            clock_event: Callable[[clock_pb2.ClockEvent], None],
+            account_update: Callable[[broker_pb2.BrokerState], None]):
         """
         Parameters
         ----------
-        process: pluto.control.processes.processes.StrategyStub
+        process_id: str
+            The id of the runtime: the key of its orders and the end of its account topic.
+        clock_event, account_update: callable
+            What the runtime does with the clock event of the trade phase and with the broker state of the account phase.
         """
         self._bus = bus
-        self._process = process
-        self._id = process.process_id
+        self._clock_event = clock_event
+        self._account_update = account_update
+        self._id = process_id
 
         # what the runtime sent in the trade phase it is running
         self._batches = 0
@@ -83,7 +95,7 @@ class RuntimeEndpoint(object):
             answers=envelope)
 
     def _account(self, state, logical_ts) -> None:
-        self._process.account_update(state)
+        self._account_update(state)
         self._account_ts = logical_ts
 
     def _on_trade(self, delivery: Delivery) -> None:
@@ -108,7 +120,7 @@ class RuntimeEndpoint(object):
         self._event = envelope
 
         try:
-            self._process.clock_event(envelope.payload)
+            self._clock_event(envelope.payload)
         except Exception as e:
             phases.fail(self._bus, phases.TRADE, envelope.logical_ts, self._id, e, log, answers=envelope)
             return

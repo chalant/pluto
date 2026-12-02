@@ -1,9 +1,6 @@
-from pluto.finance.markets import core
-
+from pluto.bus import Bus, Delivery, Start
 from pluto.control import phases
-from pluto.control.controller import process_manager
 from pluto.control.controller import behavior as bv
-from pluto.control.controller import participants
 from pluto.finance.metrics import consumer
 
 from protos import broker_pb2, clock_pb2, phases_pb2
@@ -14,48 +11,76 @@ def _asset_prices(pairs):
 
 
 class Controller(object):
-    """Owns the clock of the run and drives it through the phases of ``pluto.control.phases``, on the bus of the
-    strategy manager: at each clock event it publishes one event per phase and waits for the ``done`` of every
-    participant before the next (``PhaseError`` if one is missing). The components do the work:
-    the broker service writes the book (and publishes the stream the metrics are computed from), the strategies'
-    runtimes trade."""
+    """Owns the clock of the run and drives it through the phases of ``pluto.control.phases``, on the bus of the run: at
+    each clock event it publishes one event per phase and waits for the ``done`` of every participant before the next
+    (``PhaseError`` if one is missing). The components do the work: the broker service writes the book (and publishes the
+    stream the metrics are computed from), the strategies' runtimes trade.
+
+    It is built from the bus and the behavior (the data side of the controller) only, and it holds nothing of the other
+    components: the runtimes it expects are those the broker side registered on the bus (``registry.runtime``), what the
+    book holds comes in the broker's ``done`` of the account phase, a failure of the metrics consumer is a message
+    (``metrics.failed``)."""
 
     def __init__(
             self,
-            strategy_manager: process_manager.StrategyManager,
-            market: core.AbstractMarket,
+            bus: Bus,
             behavior: bv.AbstractControllerBehavior,
-            metrics: consumer.StreamMetrics | None = None,
             phase_timeout: float | None = phases.DEFAULT_TIMEOUT):
         """
         Parameters
         ----------
-        metrics: StreamMetrics, optional
-            The consumer of the stream of the book that computes the metrics; the controller checks it after the book
-            phase of each tick (``MetricsError``).
+        bus: pluto.bus.Bus
+            The bus of the run.
         phase_timeout: float, optional
             Seconds a phase waits for the dones of its participants on a networked bus (``None``: no deadline); a
             participant that did not answer fails the phase (``PhaseError`` naming it). Not used on the in-memory bus.
         """
-        self._strategy_manager = strategy_manager
+        self._bus = bus
         self._behavior = behavior
-        self._metrics = metrics
 
-        # the broker service fills the open orders against this market
-        strategy_manager.broker.attach_market(market)
+        # the runtimes the broker side took into the run, in registration order
+        self._runtimes = []
+        # what the book holds, by calendar: the sids, as the broker said in its last account done
+        self._held = {}
+        # the failure of the metrics consumer, if it said so
+        self._metrics_failure = None
 
-        # in process, the broker side is a participant on the bus of the run
-        bus = strategy_manager.bus
-        participants.BrokerParticipant(bus, strategy_manager)
+        # the registrations are in the log before the controller exists (the broker side registers a strategy when it is
+        # added): read from the start
+        bus.subscribe(phases.REGISTRY_TOPIC, self._on_registered, start=Start.EARLIEST)
+        bus.subscribe(phases.METRICS_FAILED_TOPIC, self._on_metrics_failed)
         self._driver = phases.PhaseDriver(bus, timeout=phase_timeout)
 
+    def _on_registered(self, delivery: Delivery) -> None:
+        process_id = delivery.envelope.payload.process_id
+
+        if process_id not in self._runtimes:
+            self._runtimes.append(process_id)
+
+    def _on_metrics_failed(self, delivery: Delivery) -> None:
+        if self._metrics_failure is None:
+            self._metrics_failure = delivery.envelope.payload
+
+    def _raise_if_metrics_failed(self) -> None:
+        failure = self._metrics_failure
+
+        if failure is not None:
+            raise consumer.MetricsError(
+                'the metrics consumer failed at event {} of the stream of the book: {}'.format(
+                    failure.sequence, failure.error))
+
     def clock_update(self, ts, evt, signals):
-        strategy_manager = self._strategy_manager
         behavior = self._behavior
         driver = self._driver
+        bus = self._bus
 
-        # read before any write of this tick: the prices of the positions the book holds now
-        last_sale_prices = behavior.get_last_sale_prices(ts, strategy_manager, signals)
+        # what the broker side registered since the last tick is in the log (other writers: on a networked bus too)
+        bus.poll(0)
+        bus.run_until_idle()
+
+        # read before any write of this tick: the prices of the positions the book holds now (said in the broker's done
+        # of the account phase of the last tick)
+        last_sale_prices = behavior.get_last_sale_prices(ts, self._held, signals)
 
         # todo: we need to optimize the control flow...
         #  we don't want data downloads and ingestion from session end
@@ -91,15 +116,14 @@ class Controller(object):
                 (phases.BROKER_ID,),
                 key=calendar_name)
 
-        # the metrics consumer reads the stream of the book as it is written (it is a subscriber of the broker
-        # service): its failure never interrupted a write of the book, which is complete here. A simulated run stops
-        # at this tick with the metrics error; the strategies do not run this tick.
-        if self._metrics is not None:
-            self._metrics.raise_if_failed()
+        # the metrics consumer reads the stream of the book as it is written: if it failed, it said so on the bus, and
+        # its failure never interrupted a write of the book, which is complete here. A simulated run stops at this tick
+        # with the metrics error; the strategies do not run this tick.
+        self._raise_if_metrics_failed()
 
         # the runtimes of the strategies: a missing done of one aborts the run (on a networked bus after the deadline
         # of the driver: a process that crashed does not make the controller wait forever)
-        runtimes = tuple(strategy_manager.session_ids)
+        runtimes = tuple(self._runtimes)
         clock = clock_pb2.ClockEvent(timestamp=stamp, event=evt)
 
         # flatten last sale prices to send to the strategies
@@ -115,6 +139,10 @@ class Controller(object):
             ts_ns,
             (phases.BROKER_ID,) + runtimes)
 
+        # the book's writes of the tick are done: what it holds is what the next tick prices
+        held = driver.done_of(phases.ACCOUNT, phases.BROKER_ID).held
+        self._held = {positions.calendar_name: tuple(positions.sids) for positions in held}
+
         # todo: we need to call all trade events first, then session end events next...
         # we could separate them into different threads: we have a thread for executing live
         # events and a thread for executing session end events...
@@ -125,7 +153,7 @@ class Controller(object):
         # advance all processes; their new orders reach the manager on the bus
         driver.drive(phases.TRADE, clock, ts_ns, runtimes)
 
-        behavior.ingest_all_data(ts, strategy_manager, signals)
+        behavior.ingest_all_data(ts, signals)
 
         # new orders reach the book: the submit event says what each runtime announced and the log shows has arrived
         announced = driver.announced_orders(ts_ns, runtimes)

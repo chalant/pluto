@@ -293,17 +293,17 @@ class StrategyTester(object):
             capital_base,
             trading_calendar)
 
-        # the metrics are computed from the stream of the book: the consumer folds it into its own copy of the book
+        # the harness is the composition root: it hands each component what it is built from. The market is the broker
+        # side's; the metrics consumer and the controller get the bus of the run and nothing else of the other components.
+        # The metrics are computed from the stream of the book: the consumer folds it into its own copy of the book
         # and calls the tracker at the observation points
-        broker = self._process_manager.broker
-        metrics = consumer.StreamMetrics(broker.start_dt, broker.capital, tracker)
-        broker.subscribe(metrics)
+        manager = self._process_manager
+        manager.attach_market(market)
 
-        for _ in loop.start(controller.Controller(
-                self._process_manager,
-                market,
-                controller_behavior,
-                metrics)):
+        metrics = consumer.StreamMetrics(loop.start_dt, capital_base, tracker)
+        metrics.subscribe(manager.bus)
+
+        for _ in loop.start(controller.Controller(manager.bus, controller_behavior)):
             pass
 
         # the controller checks it after the book phase of each tick: an error of the last tick's submit phase is not

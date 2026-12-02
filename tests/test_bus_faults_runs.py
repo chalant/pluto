@@ -35,7 +35,7 @@ from pluto.finance.metrics import consumer
 from pluto.test_utils import test_utils
 from tests.pluto_scenarios import SCENARIO_MODULES
 from tests.test_pluto_examples import _run
-from tests.test_pluto_phase_participants import FakeBehavior, FakeBroker, FakeProcess, TS, _calendar
+from tests.test_pluto_phase_participants import FakeBehavior, FakeBroker, TS, _calendar, add_runtime
 from tests.test_pluto_zipline_oracle import ZiplinePlutoFixture
 
 from protos import clock_pb2
@@ -212,14 +212,12 @@ class FakeBookRunTests(unittest.TestCase):
         with mock.patch.object(process_manager.service, 'BrokerService', FakeBroker):
             setup = types.SimpleNamespace(start=TS, capital=1000.0, data_frequency='minute', leverage=1.0)
             manager = process_manager.StrategyManager(None, setup, bus=bus)
-            ctl = controller.Controller(manager, None, FakeBehavior(), consumer.StreamMetrics(TS, 1000.0, None), phase_timeout=DEADLINE)
+            ctl = controller.Controller(bus, FakeBehavior(), phase_timeout=DEADLINE)
             processes = []
 
             for process_id in ('zzz', 'aaa', 'mmm'):
-                process = FakeProcess(process_id)
-                process.manager = manager
+                process = add_runtime(manager, process_id)
                 process.batches = 2 if process_id == 'zzz' else 1
-                manager.add_strategy(process)
                 processes.append(process)
 
             for ts, evt, calendars in TICKS:

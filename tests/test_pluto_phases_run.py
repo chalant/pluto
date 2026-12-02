@@ -130,7 +130,9 @@ class PhasesRunTests(ZiplinePlutoFixture):
         self.assertEqual(counts[phases.TRADE.done_topic], ticks)
         self.assertEqual(counts[phases.SUBMIT.done_topic], ticks)
 
-        # the metrics are not a phase: nothing is published for them on the bus
+        # the strategy was registered on the bus, the book stream went over the bus, and metrics did not fail
+        self.assertEqual(counts[phases.REGISTRY_TOPIC], 1)
+        self.assertGreater(counts[phases.BOOK_STREAM_TOPIC], 0)
         self.assertEqual({topic for topic in counts if 'metrics' in topic}, set())
 
         # the trade done of the strategy says how many orders it sent: the ones of its batches; the fills it was told
@@ -147,6 +149,11 @@ class PhasesRunTests(ZiplinePlutoFixture):
         self.assertEqual(
             sum(p.batches for t, p in published if t == phases.TRADE.done_topic), len(batches))
         self.assertEqual(sorted(told), sorted(sent))
+        # the broker's account dones report what the book holds (non-empty once the strategy has bought)
+        account_broker_dones = [
+            p for t, p in published if t == phases.ACCOUNT.done_topic and p.participant == phases.BROKER_ID]
+        self.assertEqual(len(account_broker_dones), ticks)
+        self.assertTrue(any(p.sids for done in account_broker_dones for p in done.held))
         self.assertEqual(bus.dead_letters(), ())
 
     def test_a_failing_strategy_aborts_the_run_in_the_trade_phase(self):

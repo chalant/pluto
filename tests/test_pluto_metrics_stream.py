@@ -1,6 +1,6 @@
 """The metrics are computed from the event stream of the book.
 
-``pluto.finance.metrics.consumer.StreamMetrics`` subscribes to the broker service, folds the stream into its own copy of
+``pluto.finance.metrics.consumer.StreamMetrics`` reads the stream the broker service publishes on the bus, folds it into its own copy of
 the book and reads it at the observation points (``events.Observed``): the harness (``StrategyTester.run``) feeds its
 tracker (``test_utils.TestMetricsTracker``) this way, and the equality tests (examples, oracle, scenarios) compare what
 it computes with Zipline's and with the stored results, exactly. Here: every run of the 5 examples and 21 scenarios is
@@ -20,6 +20,7 @@ import pandas as pd
 
 from pluto import examples
 from pluto.broker_service import events, service, stream
+from pluto.bus import InMemoryBus
 from pluto.finance.metrics import consumer as metrics_consumer
 from pluto.test_utils import test_utils
 
@@ -54,13 +55,21 @@ class _RecordingService(service.BrokerService):
 
 
 class _RecordedConsumer(metrics_consumer.StreamMetrics):
-    """The consumer the harness builds for the run, kept."""
+    """The consumer the harness builds for the run, kept; the consumers of ``twins`` (extra trackers) read the same bus."""
 
     created = []
+    twins = []
 
-    def __init__(self, *args):
-        super().__init__(*args)
+    def __init__(self, start_dt, capital, tracker):
+        super().__init__(start_dt, capital, tracker)
+        self._book = (start_dt, capital)
         self.created.append(self)
+
+    def subscribe(self, bus):
+        super().subscribe(bus)
+
+        for twin in self.twins:
+            _ExtraRevalue(*self._book, twin).subscribe(bus)
 
 
 class _ExtraRevalue(metrics_consumer.StreamMetrics):
@@ -89,18 +98,17 @@ def run_with_consumers(pluto_tempdir, name, environ, modules=ALL_MODULES):
     extra-revalue one, subscribed next to it (its tracker is built like the harness one, with the same arguments)."""
     _RecordingService.created.clear()
     _RecordedConsumer.created.clear()
+    _RecordedConsumer.twins.clear()
     extras = []
     original_init = test_utils.TestMetricsTracker.__init__
 
     def init(self, *args, **kwargs):
         original_init(self, *args, **kwargs)
 
-        [broker] = _RecordingService.created
         twin = test_utils.TestMetricsTracker.__new__(test_utils.TestMetricsTracker)
         original_init(twin, *args, **kwargs)
 
-        extra = _ExtraRevalue(broker.start_dt, broker.capital, twin)
-        broker.subscribe(extra)
+        _RecordedConsumer.twins.append(twin)
         extras.append(twin)
 
     with mock.patch.object(service, 'BrokerService', _RecordingService), \
@@ -199,7 +207,7 @@ class StreamMetricsRunTests(ZiplinePlutoFixture):
         message = str(raised.exception)
         self.assertIn('metrics consumer', message)
         self.assertIn('RuntimeError: the tracker broke', message)
-        self.assertIsInstance(raised.exception.__cause__, RuntimeError)
+        # the failure crosses the bus as text (metrics.failed), so the error has no cause to chain
 
         # it stopped at the tick of the failing read: five sessions started, five ended, nothing was published after
         # the observation point of the failing tick (the strategies did not run it, nothing was submitted)
@@ -368,10 +376,9 @@ class _FailedConsumer(metrics_consumer.StreamMetrics):
 
 class HarnessTests(unittest.TestCase):
     def _run(self, consumer_class):
-        broker = types.SimpleNamespace(start_dt=START, capital=CAPITAL, subscribe=lambda callback: None)
-        manager = types.SimpleNamespace(broker=broker)
+        manager = types.SimpleNamespace(bus=InMemoryBus(), attach_market=lambda market: None)
         # a loop without ticks: the controller is never driven, so nothing but the check after the loop can raise
-        loop = types.SimpleNamespace(start=lambda process: iter(()))
+        loop = types.SimpleNamespace(start=lambda process: iter(()), start_dt=START)
         benchmark_source = types.SimpleNamespace(daily_returns_series=pd.Series([0.0, 0.0]))
 
         with mock.patch.object(metrics_consumer, 'StreamMetrics', consumer_class), \

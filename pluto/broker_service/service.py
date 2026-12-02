@@ -141,6 +141,16 @@ class BrokerService(object):
         for position in self._ledgers[calendar_name].position_tracker.get_positions().values():
             yield position
 
+    @property
+    def calendar_names(self):
+        """The calendars the book has a ledger for, in the order they were added."""
+        return tuple(self._ledgers)
+
+    def held_sids(self, calendar_name):
+        """The sids of the positions of the calendar that hold something (amount not zero), in the order of
+        ``get_positions``: what the controller prices (it is told, over the bus, in the broker's account done)."""
+        return [position.asset.sid for position in self.get_positions(calendar_name) if position.amount != 0]
+
     def get_open_orders(self, calendar_name):
         """Copies of the open orders by asset (only the assets that have some)."""
         return {
