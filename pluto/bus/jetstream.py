@@ -20,27 +20,33 @@ cannot go on after a message it sent may be lost), so once the log has used up t
 of the bus. Nothing above the log retries it: `publish_with_retry` (`pluto.control.phases`) repeats only `PublishFailed`, which
 only the fault-injecting bus raises (and a retried publish would find the bus failed), so the log is where transient failures
 are absorbed, and what it lets through is final. What it tolerates, per outage: a server that is down or unreachable for
-`timeout` seconds (30 by default; the reconnect budget, every read waits for the reconnect as long, `timeout` from its start),
-and a stream that answers "unavailable" (a leader election) for `min(timeout, 5)` seconds. Longer is a `BusError` that names
-what failed; an outage of a host that does not answer at all costs `connect_timeout` (5 s) more per reconnect attempt.
+`timeout` seconds (30 by default; the reconnect budget, and every `read_new(wait=...)` call has one overall deadline of
+`timeout + max(0, wait)` from its start, bounding every read attempt by `min(remaining, _SLICE)` and abandoning stranded
+API requests at once on a disconnect so they retry after reconnect), and a stream that answers "unavailable" (a leader
+election) for `min(timeout, 5)` seconds. Longer is a `BusError` that names what failed; an outage of a host that does not
+answer at all costs `connect_timeout` (5 s) more per reconnect attempt.
 
 * Reconnect. The connection reconnects (`allow_reconnect`, an attempt every 0.1 s, `timeout` seconds in all, then `_on_closed`
   fails the log). nats-py keeps no buffer of publishes while it is down (`pending_size=0`): a request made then fails at once
-  (`OutboundBufferLimitError`) and is made again by whoever made it: the sender task waits for the reconnect, a read retries
-  (`_retry_read`) until its own deadline.
+  (`OutboundBufferLimitError`) and is made again by whoever made it: the sender task waits for the reconnect (and avoids
+  calling `publish_async` while `not nc.is_connected` so nats-py 2.17's semaphore permit and future are not leaked), and a
+  read retries (`_retry_read`) until its overall deadline.
 * Publishes. Every message carries `Nats-Msg-Id: <log id>:<number>` (an append is unique by those two, whatever its bus-level id):
   the server stores a message whose id it saw within the stream's `duplicate_window` once and acknowledges the repeat with
-  `duplicate`. The window is set explicitly, `max(120 s, 4 x timeout)` (at most `max_age`, which the server requires), and a
-  message is published again only within half of it of its first publish (`min(2 x timeout, window / 2)`): after that the log
-  fails instead of risking a duplicate. A repeat the server stored twice anyway is a `BusError` when it is read back. Published
-  again: the messages in flight (published, acknowledgement not seen) when the connection drops, once it is back; a publish
-  refused at once because the connection is down; a message whose acknowledgement says "stream unavailable"
-  (`NoStreamResponseError`). nats-py 2.17 has no acknowledgement timeout, and an answer that is an API error never reaches the
-  message's future (`_handle_async_reply` raises it inside the reply handler instead): it arrives at `error_cb`, `_on_error`,
-  which cannot tell which message it was for: 503 and 500 (`ServiceUnavailableError`, `ServerError`) publish all the messages in
-  flight again, any other (`BadRequestError`, `NotFoundError`, a malformed answer) is a `BusError` at once. `PubAck`s that never
-  come are found by the read: the message does not come back within `timeout`. Permanent errors (`MaxPayloadError`, a bad
-  subject or header, authorization, a closed connection) are not retried.
+  `duplicate`. When creating the stream the window is set explicitly, `max(120 s, 4 x timeout)` (at most `max_age`, which the
+  server requires); when attaching (`create=False`), `_open` reads the existing stream's `duplicate_window` (and `max_age`)
+  from `stream_info`. A message is published again only within half of that window of its first publish
+  (`min(2 x timeout, window / 2)`): after that the log fails instead of risking a duplicate. A repeat the server stored twice
+  anyway is a `BusError` when it is read back. Published again: the messages in flight (published, acknowledgement not seen)
+  when the connection drops, once it is back; a publish refused at once because the connection is down; a message whose
+  acknowledgement says "stream unavailable" (`NoStreamResponseError`). nats-py 2.17 has no acknowledgement timeout, and an
+  answer that is an API error never reaches the message's future (`_handle_async_reply` raises it inside the reply handler
+  instead): it arrives at `error_cb`, `_on_error`, which cannot tell which message it was for: 503 and 500
+  (`ServiceUnavailableError`, `ServerError`) publish all the messages in flight again, any other (`BadRequestError`,
+  `NotFoundError`, a malformed answer, a server `Permissions Violation`, or a `SlowConsumerError` subscription drop) is a
+  `BusError` at once. `PubAck`s that never come are found by the read: the message does not come back within `timeout` (and
+  reading an own message back retires any pending ack from `_inflight`). Permanent errors (`MaxPayloadError`, a bad subject
+  or header, authorization/permissions, a closed connection) are not retried.
 * Order. The bus relies on the stream holding the messages of a log in the order they were appended: the stream order is the
   dispatch order, and `LogBus` pairs the own entries it reads with its receipts in that order. One connection publishes in
   order, so that holds unless a message is published again after later ones were stored, which a reconnect does not do: every
@@ -54,8 +60,8 @@ what failed; an outage of a host that does not answer at all costs `connect_time
   out of place, instead of going on with a stream that differs from the order of the appends.
 
 `close()` finishes all its cleanup and then raises the first failure, so a message the broker refused cannot be lost silently at
-the end of a run. A bus that attaches late (`create=False`) to a long stream reads all of it at once, within `timeout` per
-request: a history longer than that is a `BusError`.
+the end of a run. A bus that attaches late (`create=False`) to a long stream reads all of it at once, within `timeout`:
+a history longer than that is a `BusError`.
 
 JetStream stores to disk with a periodic fsync (`sync_interval`, two minutes by default on the server): a crash of the
 machine can lose acknowledged messages unless the server is configured otherwise.
@@ -69,6 +75,7 @@ run is removed with `delete_stream(namespace)`.
 """
 
 import asyncio
+import importlib.metadata
 import json
 import math
 import os
@@ -134,7 +141,7 @@ _CONNECTION_ERRORS = (
 )
 _UNANSWERED_ERRORS = (
     TimeoutError,  # also asyncio.TimeoutError, nats.errors.TimeoutError, FlushTimeoutError, FetchTimeoutError, FetchDisconnectedError
-    nats.js.errors.NoStreamResponseError,  # js/client.py:162,216,166: "no responders" (503 status): a stream without a leader, or gone
+    nats.js.errors.NoStreamResponseError,  # js/client.py:162,216: "no responders" (503 status): a stream without a leader, or gone
     nats.js.errors.TooManyStalledMsgsError,  # js/client.py:259: only with `wait_stall`, which is not used
     nats.js.errors.ServiceUnavailableError,  # 503 of the JetStream API (js/errors.py:101)
     nats.js.errors.ServerError,  # 500 of the JetStream API (js/errors.py:109)
@@ -332,9 +339,11 @@ class JetStreamLog:
         self._new_queue: deque[_Outgoing] = deque()  # appended, not published yet, in number order
         self._retry_queue: list[_Outgoing] = []  # to be published again, in number order, before anything in `_new_queue`
         self._inflight: dict[asyncio.Future, _Outgoing] = {}  # published, acknowledgement not seen
+        self._inflight_by_num: dict[int, asyncio.Future] = {}  # own message number -> pending ack future
         self._resent: set[int] = set()  # numbers published again after a failed acknowledgement, not read back yet
         self._wake = asyncio.Event()
         self._connected = asyncio.Event()
+        self._disconnected = asyncio.Event()
         self._sending = False
         self._stopped = False  # `close` has sent what it could: the callbacks of the connection have nothing left to do
         self._epoch = 0  # incremented on disconnect to catch a publish_async suspended across it
@@ -365,6 +374,18 @@ class JetStreamLog:
         js = nc.jetstream(timeout=self._timeout)
         created = False
         try:
+            if not (
+                isinstance(getattr(nc, "_pending", None), list)
+                and type(getattr(nc, "_pending_data_size", None)) is int
+            ):
+                try:
+                    version = importlib.metadata.version("nats-py")
+                except importlib.metadata.PackageNotFoundError:
+                    version = "unknown"
+                raise BusError(
+                    f"incompatible nats-py {version}: Client lacks _pending (list) and _pending_data_size (int), "
+                    "which JetStreamLog needs to discard unsent buffered publishes on disconnect (tested with nats-py 2.17.0)"
+                )
             if create:
                 await js.add_stream(
                     StreamConfig(
@@ -376,6 +397,15 @@ class JetStreamLog:
                     )
                 )
                 created = True
+            else:
+                info = await js.stream_info(self.namespace)
+                window = info.config.duplicate_window
+                if window and window > 0:
+                    self._window = float(window)
+                max_age = info.config.max_age
+                if max_age and max_age > 0:
+                    self._window = min(self._window, float(max_age))
+                self._span = min(2 * self._timeout, self._window / 2)
             consumer = f"{self.namespace}-{uuid.uuid4().hex[:8]}"
             sub = await js.pull_subscribe(
                 self._prefix + ">",
@@ -429,18 +459,20 @@ class JetStreamLog:
 
     async def _on_disconnect(self) -> None:
         self._connected.clear()
+        self._disconnected.set()
         self._epoch += 1
         if self._stopped:
             return
         # What nats-py wrote to the socket may be lost; what it had not written yet (`_pending`) is flushed at the reconnect,
         # before anything the log publishes then, so a message lost on the wire would be stored behind its successors. Both
         # kinds are in flight here: published again below, in order. (The buffer is not part of nats-py's public interface;
-        # `pending_data_size` is, read-only. This is the one place that clears it, for the pinned `nats-py`.)
+        # `pending_data_size` is, read-only. Verified once in `_open`.)
         self._nc._pending.clear()
         self._nc._pending_data_size = 0
         self._requeue_inflight(reordering=False)
 
     async def _on_reconnect(self) -> None:
+        self._disconnected = asyncio.Event()
         self._retry_after = 0.0
         self._connected.set()
         self._wake.set()
@@ -456,17 +488,24 @@ class JetStreamLog:
             if cause is not None:
                 failure.__cause__ = cause
             self._latch(failure)
+        self._disconnected.set()
         self._connected.set()
         self._wake.set()
 
     async def _on_error(self, error: BaseException) -> None:
         """The errors nats-py cannot raise to anyone. The connection's own are the reconnect logic's business; the ones that
         matter here are the server's answers to a publish that nats-py 2.17 raises in its reply handler, so that the future
-        of the message never resolves (an API error, or a malformed answer; which message it was for is not known), and a
-        slow-consumer drop."""
-        if self._stopped or not isinstance(
-            error, (nats.js.errors.APIError, json.JSONDecodeError, nats.errors.SlowConsumerError)
-        ):
+        of the message never resolves (an API error, or a malformed answer; which message it was for is not known), a server
+        permissions violation (which leaves the connection open and arrives only here), and a slow-consumer drop."""
+        if self._stopped:
+            return
+        if isinstance(error, nats.errors.SlowConsumerError):
+            failure = BusError(f"NATS dropped messages on the subscription (slow consumer): {error}")
+            failure.__cause__ = error
+            self._latch(failure)
+            return
+        is_permissions = type(error) is nats.errors.Error and "permissions violation" in str(error).lower()
+        if not (isinstance(error, (nats.js.errors.APIError, json.JSONDecodeError)) or is_permissions):
             return
         if is_transient_error(error) and self._backoff(error):
             self._requeue_inflight(reordering=True)
@@ -482,10 +521,15 @@ class JetStreamLog:
                 continue
             ack.cancel()  # nats-py frees its slot for it, and a late answer is ignored
             del self._inflight[ack]
-            lost.append(item)
+            if self._inflight_by_num.get(item.number) is ack:
+                del self._inflight_by_num[item.number]
+            if item.number > self._own_read:
+                lost.append(item)
         self._resend(lost, reordering)
 
     def _resend(self, items: list["_Outgoing"], reordering: bool) -> None:
+        if not items:
+            return
         for item in items:
             insort(self._retry_queue, item, key=_number)
         if reordering:
@@ -525,12 +569,21 @@ class JetStreamLog:
             if delay > 0:
                 await asyncio.sleep(delay)
                 continue
+            if not self._nc.is_connected:
+                # `_process_op_err` flips `_status` to RECONNECTING before `_on_disconnect` clears `_connected`:
+                # do not call `publish_async` (which leaks a semaphore permit and `_publish_async_futures` entry
+                # on `OutboundBufferLimitError` in nats-py 2.17) and do not stamp `first_sent` for an unsent item.
+                await asyncio.sleep(0.01)
+                continue
             item = self._retry_queue.pop(0) if self._retry_queue else self._new_queue.popleft()
+            if item.number <= self._own_read:
+                continue  # already stored and read back
             epoch = self._epoch
             self._sending = True
+            was_unsent = item.first_sent is None
             try:
                 now = loop.time()
-                if item.first_sent is None:
+                if was_unsent:
                     item.first_sent = now
                 elif now - item.first_sent > self._span:
                     self._latch(BusError(
@@ -546,29 +599,45 @@ class JetStreamLog:
             except asyncio.CancelledError:
                 raise
             except Exception as error:
+                if was_unsent and isinstance(error, _CONNECTION_ERRORS):
+                    item.first_sent = None  # refused locally before sending
                 if is_transient_error(error) and self._backoff(error):
                     insort(self._retry_queue, item, key=_number)
                 else:
                     self._fail(error)
             else:
-                if epoch != self._epoch:
+                if item.number <= self._own_read:
+                    ack.cancel()
+                elif epoch != self._epoch:
                     ack.cancel()
                     insort(self._retry_queue, item, key=_number)
+                    # `item` may have been sent on the new connection ahead of earlier items in `_retry_queue`
+                    self._resent.update(
+                        queued.number for queued in self._retry_queue if queued.number < item.number
+                    )
                 else:
                     self._inflight[ack] = item
+                    self._inflight_by_num[item.number] = ack
                     ack.add_done_callback(self._acknowledged)
             finally:
                 self._sending = False
 
     def _acknowledged(self, ack) -> None:
         item = self._inflight.pop(ack, None)
-        if item is None or ack.cancelled() or self._stopped:
+        if item is None:
+            return
+        if self._inflight_by_num.get(item.number) is ack:
+            del self._inflight_by_num[item.number]
+        if ack.cancelled() or self._stopped:
             return
         error = ack.exception()
         if error is None:
             self._failures = 0
             self._unavailable_since = None
-            self._ack_seq[item.number] = ack.result().seq
+            if item.number > self._own_read:
+                self._ack_seq[item.number] = ack.result().seq
+        elif item.number <= self._own_read:
+            return
         elif is_transient_error(error) and self._backoff(error):
             self._resend([item], reordering=True)
         else:
@@ -577,6 +646,10 @@ class JetStreamLog:
     def _latch(self, failure: BusError) -> None:
         if self._failure is None:
             self._failure = failure
+            for attr in ("_disconnected", "_connected", "_wake"):
+                event = getattr(self, attr, None)
+                if event is not None:
+                    event.set()
 
     def _fail(self, error: BaseException) -> None:
         failure = BusError(f"NATS did not take a message: {error.__class__.__name__}: {error}")
@@ -584,83 +657,195 @@ class JetStreamLog:
         self._latch(failure)
 
     def read_new(self, wait: float = 0.0, complete: bool = True) -> list[tuple[int, str, bytes, int | None]]:
-        return self._call(self._fetch(wait, complete), self._timeout * 2 + wait)
+        return self._call(self._fetch(wait, complete), self._timeout * 2 + max(0.0, wait))
 
-    async def _retry_read(self, op, deadline: float, *, retry_timeout: bool = False):
-        """`op()`, made again while it fails with a transient error (reads have no side effects) until `deadline`; during a
-        reconnect it waits for the connection. `retry_timeout`: a `TimeoutError` is a failure too (a request that was not
-        answered); of a `fetch` it only says that nothing came, which the caller handles."""
+    async def _wait_connected(self, remaining: float, cause: BaseException | None = None) -> None:
+        """Waits for the connection to come back within `remaining` seconds, or raises `BusError`."""
+        if remaining <= 0:
+            if self._failure is not None:
+                raise self._failure from None
+            raise BusError(
+                f"the connection to NATS was lost and not restored within {self._timeout:g} s"
+            ) from cause
+        if self._connected.is_set() and self._nc.is_reconnecting:
+            await asyncio.sleep(min(0.01, remaining))
+            return
+        try:
+            await asyncio.wait_for(self._connected.wait(), remaining)
+        except TimeoutError:
+            if self._failure is not None:
+                raise self._failure from None
+            raise BusError(
+                f"the connection to NATS was lost and not restored within {self._timeout:g} s"
+            ) from cause
+
+    async def _run_until_disconnect(self, coro, timeout: float):
+        """Runs a stateless request coroutine, cancelling it immediately on disconnect or `timeout`."""
+        disconnected = self._disconnected
+        op_task = asyncio.create_task(coro)
+        disc_task = asyncio.create_task(disconnected.wait())
+        try:
+            done, _ = await asyncio.wait(
+                (op_task, disc_task), timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+            )
+            if op_task in done:
+                return op_task.result()
+            op_task.cancel()
+            await asyncio.gather(op_task, return_exceptions=True)
+            if disc_task in done:
+                raise FetchDisconnectedError()
+            raise TimeoutError()
+        finally:
+            if not disc_task.done():
+                disc_task.cancel()
+                await asyncio.gather(disc_task, return_exceptions=True)
+            if not op_task.done():
+                op_task.cancel()
+                await asyncio.gather(op_task, return_exceptions=True)
+
+    async def _retry_read(
+        self,
+        op,
+        deadline: float,
+        *,
+        retry_timeout: bool = False,
+        cancel_on_disconnect: bool = False,
+    ):
+        """`op(remaining)`, made again while it fails with a transient error (reads have no side effects) until `deadline`;
+        during a reconnect it waits for the connection.
+        - `retry_timeout`: a plain `TimeoutError` (other than `FetchDisconnectedError`, which is always retried) is a
+          failure too (a request that was not answered); of a `fetch` it only says that nothing came, which the caller handles.
+        - `cancel_on_disconnect`: race `op` against a disconnect event (for `nc.request`-based API calls like `consumer_info`
+          and `stream_info`, whose futures in nats-py `_resp_map` are not resolved on disconnect; never for `sub.fetch`,
+          which already aborts on disconnect and returns any messages already pulled)."""
         loop = asyncio.get_running_loop()
         delay = _RETRY_DELAY
         while True:
             if self._failure is not None:
                 raise self._failure
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                if not self._connected.is_set() or self._nc.is_reconnecting:
+                    raise BusError(
+                        f"the connection to NATS was lost and not restored within {self._timeout:g} s"
+                    )
+                if retry_timeout:
+                    raise BusError("NATS did not answer in time: TimeoutError")
+                raise TimeoutError()
+            if not self._connected.is_set() or self._nc.is_reconnecting:
+                await self._wait_connected(remaining)
+                continue
             try:
-                return await op()
+                if cancel_on_disconnect:
+                    return await self._run_until_disconnect(op(remaining), remaining)
+                return await op(remaining)
             except Exception as error:
                 if self._failure is not None:
                     raise self._failure
-                retry = (
-                    isinstance(error, FetchDisconnectedError)
-                    or (retry_timeout if isinstance(error, TimeoutError) else is_transient_error(error))
+                disconnected = isinstance(error, FetchDisconnectedError)
+                retry = disconnected or (
+                    retry_timeout if isinstance(error, TimeoutError) else is_transient_error(error)
                 )
                 remaining = deadline - loop.time()
-                if not retry or remaining <= 0:
+                if not retry:
                     raise
-                if self._connected.is_set():
-                    await asyncio.sleep(min(delay, remaining))
-                    delay = min(delay * 2, 0.2)
-                else:
-                    try:
-                        await asyncio.wait_for(self._connected.wait(), remaining)
-                    except TimeoutError:
-                        if self._failure is not None:
-                            raise self._failure from None
+                if remaining <= 0:
+                    if disconnected or not self._connected.is_set() or self._nc.is_reconnecting:
                         raise BusError(
                             f"the connection to NATS was lost and not restored within {self._timeout:g} s"
                         ) from error
+                    raise BusError(f"NATS did not answer in time: {error.__class__.__name__}") from error
+                if disconnected or not self._connected.is_set() or self._nc.is_reconnecting:
+                    await self._wait_connected(remaining, error)
+                else:
+                    await asyncio.sleep(min(delay, remaining))
+                    delay = min(delay * 2, 0.2)
 
     async def _fetch(self, wait: float, complete: bool) -> list[tuple[int, str, bytes, int | None]]:
         entries: list[tuple[int, str, bytes, int | None]] = []
         sub = self._sub
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + self._timeout
+        start = loop.time()
+        own_deadline = start + self._timeout
+        deadline = own_deadline + max(0.0, wait)
         while self._own_read < self._appended:
             # this log's own messages are on their way back: a request returns them (and what is behind them) as soon as stored
             if self._failure is not None:
                 raise self._failure
-            remaining = deadline - loop.time()
+            remaining = own_deadline - loop.time()
             if remaining <= 0:
                 raise BusError("NATS did not return the messages this log appended in time")
             try:
                 messages = await self._retry_read(
-                    lambda: sub.fetch(_BATCH, timeout=min(remaining, _SLICE)), deadline
+                    lambda rem: sub.fetch(_BATCH, timeout=max(0.001, min(rem, _SLICE))),
+                    own_deadline,
                 )
+            except FetchDisconnectedError:
+                raise
             except TimeoutError:
-                if await self._own_message_dropped(check_stream=True, deadline=deadline):
+                if loop.time() < own_deadline and await self._own_message_dropped(
+                    check_stream=True, deadline=own_deadline
+                ):
                     raise BusError(_LIMITS_MESSAGE) from None
                 continue
             self._take(messages, entries)
-            if self._own_read < self._appended and await self._own_message_dropped(check_stream=False, deadline=deadline):
+            if self._own_read < self._appended and await self._own_message_dropped(
+                check_stream=False, deadline=own_deadline
+            ):
                 raise BusError(_LIMITS_MESSAGE)
         if self._failure is not None:
             raise self._failure
         while complete:
-            pending = (await self._retry_read(sub.consumer_info, deadline, retry_timeout=True)).num_pending
+            pending = (
+                await self._retry_read(
+                    lambda rem: self._js.consumer_info(
+                        self.namespace, self._consumer, timeout=max(0.001, min(rem, _SLICE))
+                    ),
+                    deadline,
+                    retry_timeout=True,
+                    cancel_on_disconnect=True,
+                )
+            ).num_pending
             if pending == 0:
                 if entries or wait <= 0:
                     break
-                try:
-                    messages = await self._retry_read(
-                        lambda: sub.fetch(_BATCH, timeout=wait), loop.time() + wait + self._timeout
-                    )
-                except TimeoutError:
+                wait_end = min(deadline, loop.time() + wait)
+                while True:
+                    if wait_end - loop.time() <= 0:
+                        break
+                    try:
+                        messages = await self._retry_read(
+                            lambda rem: sub.fetch(
+                                _BATCH,
+                                timeout=max(
+                                    0.001,
+                                    min(
+                                        rem,
+                                        wait_end - loop.time() if wait_end > loop.time() else min(wait, 0.05),
+                                        _SLICE,
+                                    ),
+                                ),
+                            ),
+                            deadline,
+                        )
+                    except FetchDisconnectedError:
+                        raise
+                    except TimeoutError:
+                        continue
+                    self._take(messages, entries)
                     break
-                self._take(messages, entries)
                 break
-            messages = await self._retry_read(
-                lambda: sub.fetch(min(pending, _BATCH), timeout=self._timeout), loop.time() + self._timeout
-            )
+            try:
+                messages = await self._retry_read(
+                    lambda rem: sub.fetch(min(pending, _BATCH), timeout=max(0.001, min(rem, _SLICE))),
+                    deadline,
+                )
+            except FetchDisconnectedError:
+                raise
+            except TimeoutError:
+                if loop.time() >= deadline:
+                    raise BusError("NATS did not answer in time: TimeoutError") from None
+                continue
             self._take(messages, entries)
         return entries
 
@@ -679,16 +864,20 @@ class JetStreamLog:
                 if own != self._own_read:
                     raise BusError(self._misplaced(self._own_read, sequence))
                 self._resent.discard(own)
+                ack = self._inflight_by_num.pop(own, None)
+                if ack is not None:
+                    self._inflight.pop(ack, None)
+                    ack.cancel()
             self._read_seq = sequence
             entries.append((sequence, message.subject[prefix_length:], message.data, own))
 
     def _misplaced(self, expected: int, sequence: int) -> str:
-        """Why message `expected` of this log is not the next own one: published again behind later ones, or (it was stored
-        before this one, as its acknowledgement says) dropped by the stream's limits."""
+        """Why message `expected` of this log is not the next own one: dropped by the stream's limits (it was acknowledged
+        as stored before `sequence`), or stored out of order / never acknowledged before a later own message."""
         stored = self._ack_seq.get(expected)
-        if expected in self._resent and (stored is None or stored > sequence):
-            return _ORDER_MESSAGE.format(number=expected)
-        return _LIMITS_MESSAGE
+        if stored is not None and stored < sequence:
+            return _LIMITS_MESSAGE
+        return _ORDER_MESSAGE.format(number=expected)
 
     async def _own_message_dropped(self, check_stream: bool, deadline: float | None = None) -> bool:
         """Whether the next own message this log waits for was stored (acknowledged) and is gone: the stream's limits dropped
@@ -702,7 +891,12 @@ class JetStreamLog:
         if not check_stream:
             return False
         limit = asyncio.get_running_loop().time() + self._timeout if deadline is None else deadline
-        info = await self._retry_read(lambda: self._js.stream_info(self.namespace), limit, retry_timeout=True)
+        info = await self._retry_read(
+            lambda rem: asyncio.wait_for(self._js.stream_info(self.namespace), max(0.001, min(rem, _SLICE))),
+            limit,
+            retry_timeout=True,
+            cancel_on_disconnect=True,
+        )
         return info.state.first_seq > stored
 
     def close(self) -> None:
@@ -734,18 +928,28 @@ class JetStreamLog:
         self._stopped = True
         self._sender.cancel()
         await asyncio.gather(self._sender, return_exceptions=True)
-        if self._nc.is_reconnecting:  # the cleanup below needs the connection
-            try:
-                await asyncio.wait_for(self._connected.wait(), self._timeout)
-            except TimeoutError:
-                pass
+        reconnect_end = loop.time() + self._timeout
+        while self._nc.is_reconnecting and loop.time() < reconnect_end:
+            remaining = reconnect_end - loop.time()
+            if self._connected.is_set():
+                # `_process_op_err` set RECONNECTING before `_on_disconnect` cleared `_connected`
+                await asyncio.sleep(min(0.01, remaining))
+            else:
+                try:
+                    await asyncio.wait_for(self._connected.wait(), remaining)
+                except TimeoutError:
+                    break
         try:
             try:
-                await self._js.delete_consumer(self.namespace, self._consumer)
+                try:
+                    await self._js.delete_consumer(self.namespace, self._consumer)
+                except NotFoundError:
+                    pass
                 if self._drop_on_close:
-                    await self._js.delete_stream(self.namespace)
-            except NotFoundError:
-                pass
+                    try:
+                        await self._js.delete_stream(self.namespace)
+                    except NotFoundError:
+                        pass
             except Exception as error:
                 failure = failure or BusError(f"NATS cleanup failed: {error.__class__.__name__}: {error}")
         finally:
