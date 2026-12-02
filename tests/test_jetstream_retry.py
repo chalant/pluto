@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.parse
 import uuid
 from collections import deque
 from types import SimpleNamespace
@@ -32,8 +33,7 @@ import nats.errors  # noqa: E402
 import nats.js.errors  # noqa: E402
 from nats.js.api import PubAck  # noqa: E402
 
-from pluto import examples  # noqa: E402
-from pluto.bus import BusError, InMemoryBus, PublishFailed, SerializingBus, Start  # noqa: E402
+from pluto.bus import BusError, PublishFailed, SerializingBus, Start  # noqa: E402
 from pluto.bus.jetstream import (  # noqa: E402
     DEFAULT_URL,
     JetStreamLog,
@@ -50,8 +50,7 @@ from tests.test_pluto_examples import _run  # noqa: E402
 from tests.test_pluto_phases_run import RUNS  # noqa: E402
 from tests.test_pluto_zipline_oracle import ZiplinePlutoFixture  # noqa: E402
 
-SCRATCH_ROOT = "/home/yves/.cache/hades-pluto-dev/stage2-jsretry"
-NATS_SERVER_BIN = "/home/yves/.cache/hades-spike/brokers/nats/nats-server"
+NATS_SERVER_BIN = os.environ.get("NATS_SERVER_BIN") or shutil.which("nats-server")
 
 
 def _free_port() -> int:
@@ -73,6 +72,7 @@ class _DroppingTcpProxy:
         self._stop = threading.Event()
         self._server: socket.socket | None = None
         self._active_sockets: list[socket.socket] = []
+        self._handler_threads: list[threading.Thread] = []
         self._lock = threading.Lock()
         self._thread = threading.Thread(target=self._serve, daemon=True, name="test-nats-proxy")
 
@@ -98,7 +98,11 @@ class _DroppingTcpProxy:
                 except OSError:
                     pass
             self._active_sockets.clear()
+            handlers = list(self._handler_threads)
+            self._handler_threads.clear()
         self._thread.join(5)
+        for handler in handlers:
+            handler.join(5)
 
     def _serve(self) -> None:
         assert self._server is not None
@@ -109,7 +113,10 @@ class _DroppingTcpProxy:
                 continue
             except OSError:
                 break
-            threading.Thread(target=self._handle, args=(client,), daemon=True).start()
+            handler = threading.Thread(target=self._handle, args=(client,), daemon=True)
+            with self._lock:
+                self._handler_threads.append(handler)
+            handler.start()
 
     def _handle(self, client: socket.socket) -> None:
         try:
@@ -131,10 +138,15 @@ class _DroppingTcpProxy:
                     data = src.recv(65536)
                     if not data:
                         break
-                    if count_bytes and self._drop_after_client_bytes is not None and self.drops == 0:
-                        self._client_bytes += len(data)
-                        if self._client_bytes >= self._drop_after_client_bytes:
-                            self.drops += 1
+                    if count_bytes and self._drop_after_client_bytes is not None:
+                        should_drop = False
+                        with self._lock:
+                            if self.drops == 0:
+                                self._client_bytes += len(data)
+                                if self._client_bytes >= self._drop_after_client_bytes:
+                                    self.drops += 1
+                                    should_drop = True
+                        if should_drop:
                             break
                     dst.sendall(data)
             except OSError:
@@ -276,7 +288,15 @@ class _StubBroker:
         self.stream: list[SimpleNamespace] = []
         self.seen_ids: dict[str, int] = {}
         self.cursor = 0
-        self.nc = SimpleNamespace(_pending=[], _pending_data_size=0, is_reconnecting=False, last_error=None)
+        self.nc = SimpleNamespace(
+            _pending=[],
+            _pending_data_size=0,
+            is_connected=True,
+            is_reconnecting=False,
+            is_closed=False,
+            last_error=None,
+            close=mock.AsyncMock(),
+        )
 
     def store(self, subject: str, data: bytes, headers: dict[str, str]) -> PubAck:
         msg_id = headers.get("Nats-Msg-Id")
@@ -303,7 +323,7 @@ class _StubBroker:
         await asyncio.sleep(0.01)
         raise TimeoutError()
 
-    async def consumer_info(self):
+    async def consumer_info(self, stream: str, consumer: str, timeout: float | None = None):
         return SimpleNamespace(num_pending=len(self.stream) - self.cursor)
 
     async def stream_info(self, namespace: str):
@@ -314,7 +334,9 @@ def _make_stub_log(broker: _StubBroker, publish_async, *, timeout: float = 2.0) 
     log = JetStreamLog.__new__(JetStreamLog)
     log.namespace = "stubns"
     log._prefix = "stubns."
+    log._consumer = "stub-consumer"
     log._id = "log123456789"
+    log._drop_on_close = False
     log._timeout = timeout
     log._window = max(120.0, 4 * timeout)
     log._span = min(2 * timeout, log._window / 2)
@@ -326,10 +348,12 @@ def _make_stub_log(broker: _StubBroker, publish_async, *, timeout: float = 2.0) 
     log._new_queue = deque()
     log._retry_queue = []
     log._inflight = {}
+    log._inflight_by_num = {}
     log._resent = set()
     log._wake = asyncio.Event()
     log._connected = asyncio.Event()
     log._connected.set()
+    log._disconnected = asyncio.Event()
     log._sending = False
     log._stopped = False
     log._epoch = 0
@@ -339,10 +363,15 @@ def _make_stub_log(broker: _StubBroker, publish_async, *, timeout: float = 2.0) 
     log._ack_seq = {}
     log._read_seq = 0
     log._nc = broker.nc
-    log._js = SimpleNamespace(publish_async=publish_async, stream_info=broker.stream_info)
-    log._sub = SimpleNamespace(fetch=broker.fetch, consumer_info=broker.consumer_info)
+    log._js = SimpleNamespace(
+        publish_async=publish_async,
+        stream_info=broker.stream_info,
+        consumer_info=broker.consumer_info,
+        delete_consumer=mock.AsyncMock(),
+        delete_stream=mock.AsyncMock(),
+    )
+    log._sub = SimpleNamespace(fetch=broker.fetch)
     return log
-
 
 class JetStreamOrderAndDisconnectUnitTests(unittest.TestCase):
     """Deterministic unit tests for ordering under async ack failures, disconnect pending buffer, and _on_error."""
@@ -506,12 +535,18 @@ class JetStreamOrderAndDisconnectUnitTests(unittest.TestCase):
                 self.assertEqual(len(broker.nc._pending), 1)
 
                 disconnected = True
+                broker.nc.is_connected = False
+                broker.nc.is_reconnecting = True
                 await log._on_disconnect()
                 self.assertEqual(broker.nc._pending, [])
                 self.assertEqual(broker.nc._pending_data_size, 0)
                 self.assertEqual([item.number for item in log._retry_queue], [1, 2, 3])
 
+                broker.nc.is_connected = True
+                broker.nc.is_reconnecting = False
                 await log._on_reconnect()
+                while len(broker.stream) < 3:
+                    await asyncio.sleep(0.005)
                 entries = await log._fetch(0.0, False)
             finally:
                 log._stopped = True
@@ -535,16 +570,457 @@ class JetStreamOrderAndDisconnectUnitTests(unittest.TestCase):
                 nats.js.errors.NotFoundError(code=404, description="missing"),
                 json.JSONDecodeError("malformed", "x", 0),
                 nats.errors.SlowConsumerError("s", "r", 1, None),
+                nats.errors.Error('nats: Permissions Violation for Publish to "stubns.a"'),
+                nats.errors.Error('nats: permissions violation for publish to "stubns.a"'),
             ):
-                with self.subTest(err=type(err).__name__):
+                with self.subTest(err=f"{type(err).__name__}({err})"):
                     broker = _StubBroker()
                     log = _make_stub_log(broker, mock.AsyncMock())
                     await log._on_error(err)
                     self.assertIsInstance(log._failure, BusError)
                     self.assertIs(log._failure.__cause__, err)
+                    if isinstance(err, nats.errors.SlowConsumerError):
+                        self.assertIn("slow consumer", str(log._failure))
+                        self.assertNotIn("did not take a message", str(log._failure))
 
         asyncio.run(run())
 
+    def test_send_loop_waits_while_not_is_connected_without_calling_publish_async_or_stamping_first_sent(self):
+        """M1: while nc.is_connected is False before _on_disconnect runs, do not call publish_async or stamp first_sent."""
+        async def run():
+            broker = _StubBroker()
+            broker.nc.is_connected = False
+            broker.nc.is_reconnecting = True
+            calls = 0
+
+            async def publish_async(subject, data, headers=None):
+                nonlocal calls
+                calls += 1
+                fut = asyncio.get_running_loop().create_future()
+                fut.set_result(broker.store(subject, data, headers))
+                return fut
+
+            log = _make_stub_log(broker, publish_async)
+            # Note: log._connected is still set, simulating _process_op_err before _on_disconnect ran.
+            item = _Outgoing(log._prefix + "a", b"1", 1)
+            log._appended = 1
+            log._enqueue(item)
+            sender = asyncio.create_task(log._send_loop())
+            try:
+                await asyncio.sleep(0.05)
+                self.assertEqual(calls, 0)
+                self.assertIsNone(item.first_sent)
+
+                await log._on_disconnect()
+                broker.nc.is_connected = True
+                broker.nc.is_reconnecting = False
+                await log._on_reconnect()
+                entries = await log._fetch(0.0, False)
+            finally:
+                log._stopped = True
+                sender.cancel()
+                await asyncio.gather(sender, return_exceptions=True)
+
+            self.assertEqual(calls, 1)
+            self.assertIsNotNone(item.first_sent)
+            self.assertEqual(entries, [(1, "a", b"1", 1)])
+
+        asyncio.run(run())
+
+    def test_span_cutoff_refuses_republish_past_half_duplicate_window(self):
+        """M7: once first_sent is older than _span, _send_loop latches BusError instead of republishing."""
+        async def run():
+            broker = _StubBroker()
+            publish_async = mock.AsyncMock()
+            log = _make_stub_log(broker, publish_async, timeout=0.5)
+            log._window = 2.0
+            log._span = 1.0
+            loop = asyncio.get_running_loop()
+            item = _Outgoing(log._prefix + "a", b"1", 1, first_sent=loop.time() - 2.0)
+            log._appended = 1
+            log._retry_queue.append(item)
+            log._wake.set()
+
+            await log._send_loop()
+
+            publish_async.assert_not_awaited()
+            self.assertIsInstance(log._failure, BusError)
+            self.assertIn("could not be stored within 1 s", str(log._failure))
+            self.assertIn("duplicate window 2 s", str(log._failure))
+
+        asyncio.run(run())
+
+    def test_duplicate_own_message_in_stream_raises_duplicate_message(self):
+        """M7: reading an own message number twice raises BusError with _DUPLICATE_MESSAGE."""
+        async def run():
+            broker = _StubBroker()
+            log = _make_stub_log(broker, mock.AsyncMock())
+            log._window = 120.0
+            log._appended = 1
+            headers = {"Pluto-Log": log._id, "Pluto-N": "1"}
+            msg1 = SimpleNamespace(
+                subject="stubns.a",
+                data=b"1",
+                headers=headers,
+                metadata=SimpleNamespace(sequence=SimpleNamespace(stream=1)),
+            )
+            msg2 = SimpleNamespace(
+                subject="stubns.a",
+                data=b"1",
+                headers=headers,
+                metadata=SimpleNamespace(sequence=SimpleNamespace(stream=2)),
+            )
+            with self.assertRaises(BusError) as ctx:
+                log._take([msg1, msg2], [])
+            self.assertIn("message 1 of this log is in the stream twice", str(ctx.exception))
+            self.assertIn("duplicate window 120 s", str(ctx.exception))
+
+        asyncio.run(run())
+
+    def test_unavailable_span_exhaustion_latches_bus_error(self):
+        """M7: repeated stream-unavailable errors past _unavailable_span latch BusError."""
+        async def run():
+            broker = _StubBroker()
+            attempts = 0
+
+            async def publish_async(subject, data, headers=None):
+                nonlocal attempts
+                attempts += 1
+                fut = asyncio.get_running_loop().create_future()
+                fut.set_exception(nats.js.errors.NoStreamResponseError())
+                return fut
+
+            log = _make_stub_log(broker, publish_async, timeout=0.15)
+            log._unavailable_span = 0.12
+            log._appended = 1
+            log._enqueue(_Outgoing(log._prefix + "a", b"1", 1))
+
+            sender = asyncio.create_task(log._send_loop())
+            try:
+                await asyncio.wait_for(sender, timeout=2.0)
+            finally:
+                if not sender.done():
+                    sender.cancel()
+                    await asyncio.gather(sender, return_exceptions=True)
+
+            self.assertGreaterEqual(attempts, 2)
+            self.assertIsInstance(log._failure, BusError)
+            self.assertIsInstance(log._failure.__cause__, nats.js.errors.NoStreamResponseError)
+
+        asyncio.run(run())
+
+    def test_epoch_guard_requeues_and_marks_earlier_items_as_resent(self):
+        """M6 + M7: publish_async suspended across a disconnect/reconnect cancels ack, requeues, and marks earlier items resent."""
+        async def run():
+            broker = _StubBroker()
+            suspended = asyncio.Event()
+            release = asyncio.Event()
+            returned_futs: list[asyncio.Future] = []
+
+            async def publish_async(subject, data, headers=None):
+                num = int(headers["Pluto-N"])
+                fut = asyncio.get_running_loop().create_future()
+                returned_futs.append(fut)
+                if num == 2 and len(returned_futs) == 1:
+                    suspended.set()
+                    await release.wait()
+                return fut
+
+            log = _make_stub_log(broker, publish_async)
+            # Message 1 is already in _retry_queue; message 2 starts publish_async and suspends across disconnect.
+            item1 = _Outgoing(log._prefix + "a", b"1", 1)
+            item2 = _Outgoing(log._prefix + "b", b"2", 2)
+            log._appended = 2
+            log._enqueue(item2)
+            sender = asyncio.create_task(log._send_loop())
+            try:
+                await asyncio.wait_for(suspended.wait(), timeout=1.0)
+                # Disconnect happens while publish_async(item2) is suspended; item1 is placed in _retry_queue.
+                await log._on_disconnect()
+                log._retry_queue.append(item1)
+                await log._on_reconnect()
+                # Prevent _send_loop from immediately resending after handling the epoch mismatch.
+                log._connected.clear()
+                release.set()
+                await asyncio.sleep(0.02)
+
+                self.assertTrue(returned_futs[0].cancelled())
+                self.assertEqual([i.number for i in log._retry_queue], [1, 2])
+                self.assertIn(1, log._resent)
+                self.assertEqual(log._inflight, {})
+                self.assertEqual(log._inflight_by_num, {})
+            finally:
+                log._stopped = True
+                sender.cancel()
+                await asyncio.gather(sender, return_exceptions=True)
+
+        asyncio.run(run())
+
+    def test_misplaced_reports_order_error_when_fetch_beats_error_reply(self):
+        """M6: when expected message was never acknowledged (stored is None), report _ORDER_MESSAGE even if not in _resent."""
+        broker = _StubBroker()
+        log = _make_stub_log(broker, mock.AsyncMock())
+        log._appended = 2
+        msg2 = SimpleNamespace(
+            subject="stubns.b",
+            data=b"2",
+            headers={"Pluto-Log": log._id, "Pluto-N": "2"},
+            metadata=SimpleNamespace(sequence=SimpleNamespace(stream=1)),
+        )
+        with self.assertRaises(BusError) as ctx:
+            log._take([msg2], [])
+        self.assertIn("message 1", str(ctx.exception))
+        self.assertIn("stored after messages that were appended after it", str(ctx.exception))
+        self.assertNotIn("stream's limits", str(ctx.exception))
+
+    def test_take_retires_own_message_from_inflight_and_late_ack_does_not_leak_ack_seq(self):
+        """M3: _take cancels pending ack and clears _inflight; late _acknowledged does not populate _ack_seq."""
+        async def run():
+            broker = _StubBroker()
+            log = _make_stub_log(broker, mock.AsyncMock(), timeout=1.0)
+            log._sender = asyncio.create_task(asyncio.sleep(10))
+            loop = asyncio.get_running_loop()
+
+            # Case 1: msg 1 has an unresolved ack in _inflight; _take reads msg 1 back and retires it.
+            item1 = _Outgoing(log._prefix + "a", b"1", 1)
+            ack1 = loop.create_future()
+            log._appended = 1
+            log._inflight[ack1] = item1
+            log._inflight_by_num[1] = ack1
+            ack1.add_done_callback(log._acknowledged)
+            broker.store(item1.subject, item1.data, {"Pluto-Log": log._id, "Pluto-N": "1", "Nats-Msg-Id": f"{log._id}:1"})
+
+            entries = await log._fetch(0.0, False)
+            self.assertEqual(entries, [(1, "a", b"1", 1)])
+            self.assertTrue(ack1.cancelled())
+            self.assertEqual(log._inflight, {})
+            self.assertEqual(log._inflight_by_num, {})
+
+            # Case 2: msg 2's fetch beats its PubAck callback -> _acknowledged must not leak into _ack_seq.
+            item2 = _Outgoing(log._prefix + "b", b"2", 2)
+            ack2 = loop.create_future()
+            log._appended = 2
+            log._inflight[ack2] = item2
+            log._inflight_by_num[2] = ack2
+            pub_ack2 = broker.store(
+                item2.subject, item2.data, {"Pluto-Log": log._id, "Pluto-N": "2", "Nats-Msg-Id": f"{log._id}:2"}
+            )
+            entries2 = await log._fetch(0.0, False)
+            self.assertEqual(entries2, [(2, "b", b"2", 2)])
+            # Even if an ack callback runs after _take already read msg 2 (e.g. ack completed before _take), no leak:
+            late_ack = loop.create_future()
+            late_ack.set_result(pub_ack2)
+            log._inflight[late_ack] = item2
+            log._acknowledged(late_ack)
+            self.assertNotIn(2, log._ack_seq)
+
+            # _shutdown completes promptly without waiting for timeout since _inflight is empty.
+            started = loop.time()
+            failure = await log._shutdown()
+            self.assertIsNone(failure)
+            self.assertLess(loop.time() - started, 0.5)
+
+        asyncio.run(run())
+
+    def test_retry_read_retries_transient_errors_and_succeeds(self):
+        """M7: _retry_read retries FetchDisconnectedError, OutboundBufferLimitError, and ServiceUnavailableError."""
+        async def run():
+            for err in (
+                nats.js.errors.FetchDisconnectedError(),
+                nats.errors.OutboundBufferLimitError(),
+                nats.js.errors.ServiceUnavailableError(code=503, description="unavailable"),
+            ):
+                with self.subTest(err=type(err).__name__):
+                    broker = _StubBroker()
+                    log = _make_stub_log(broker, mock.AsyncMock(), timeout=1.0)
+                    attempts = 0
+
+                    async def op(remaining):
+                        nonlocal attempts
+                        attempts += 1
+                        if attempts == 1:
+                            raise err
+                        return "ok"
+
+                    deadline = asyncio.get_running_loop().time() + 1.0
+                    result = await log._retry_read(op, deadline)
+                    self.assertEqual(result, "ok")
+                    self.assertEqual(attempts, 2)
+
+        asyncio.run(run())
+
+    def test_stranded_consumer_info_and_stream_info_abandoned_on_disconnect_and_retried(self):
+        """H1: consumer_info/stream_info stranded by a disconnect are cancelled at once and retried after reconnect."""
+        async def run():
+            broker = _StubBroker()
+            log = _make_stub_log(broker, mock.AsyncMock(), timeout=5.0)
+            info_calls = 0
+            first_cancelled = False
+
+            async def slow_then_fast_consumer_info(stream, consumer, timeout=None):
+                nonlocal info_calls, first_cancelled
+                info_calls += 1
+                if info_calls == 1:
+                    try:
+                        await asyncio.sleep(30.0)
+                    except asyncio.CancelledError:
+                        first_cancelled = True
+                        raise
+                return SimpleNamespace(num_pending=0)
+
+            log._js.consumer_info = slow_then_fast_consumer_info
+
+            async def trigger_blip():
+                await asyncio.sleep(0.03)
+                broker.nc.is_connected = False
+                broker.nc.is_reconnecting = True
+                await log._on_disconnect()
+                await asyncio.sleep(0.03)
+                broker.nc.is_connected = True
+                broker.nc.is_reconnecting = False
+                await log._on_reconnect()
+
+            started = asyncio.get_running_loop().time()
+            blip = asyncio.create_task(trigger_blip())
+            entries = await log._fetch(0.0, True)
+            await blip
+            elapsed = asyncio.get_running_loop().time() - started
+
+            self.assertEqual(entries, [])
+            self.assertTrue(first_cancelled)
+            self.assertEqual(info_calls, 2)
+            self.assertLess(elapsed, 1.0)
+
+            # Also verify stranded stream_info in _own_message_dropped:
+            stream_calls = 0
+            stream_cancelled = False
+
+            async def slow_then_fast_stream_info(namespace):
+                nonlocal stream_calls, stream_cancelled
+                stream_calls += 1
+                if stream_calls == 1:
+                    try:
+                        await asyncio.sleep(30.0)
+                    except asyncio.CancelledError:
+                        stream_cancelled = True
+                        raise
+                return SimpleNamespace(state=SimpleNamespace(first_seq=5))
+
+            log._js.stream_info = slow_then_fast_stream_info
+            log._ack_seq[1] = 2
+            started = asyncio.get_running_loop().time()
+            blip2 = asyncio.create_task(trigger_blip())
+            dropped = await log._own_message_dropped(check_stream=True)
+            await blip2
+            elapsed = asyncio.get_running_loop().time() - started
+
+            self.assertTrue(dropped)
+            self.assertTrue(stream_cancelled)
+            self.assertEqual(stream_calls, 2)
+            self.assertLess(elapsed, 1.0)
+
+        asyncio.run(run())
+
+    def test_retry_read_and_fetch_bound_every_attempt_by_remaining_deadline(self):
+        """H2: each read attempt gets timeout <= min(remaining, _SLICE) and overall _fetch does not overrun deadline."""
+        async def run():
+            broker = _StubBroker()
+            log = _make_stub_log(broker, mock.AsyncMock(), timeout=0.25)
+            seen_timeouts: list[float] = []
+
+            async def slow_consumer_info(stream, consumer, timeout=None):
+                seen_timeouts.append(timeout)
+                await asyncio.sleep(min(timeout, 0.08))
+                raise TimeoutError()
+
+            log._js.consumer_info = slow_consumer_info
+            started = asyncio.get_running_loop().time()
+            with self.assertRaises(BusError):
+                await log._fetch(0.0, True)
+            elapsed = asyncio.get_running_loop().time() - started
+
+            self.assertGreaterEqual(len(seen_timeouts), 2)
+            for t in seen_timeouts:
+                self.assertLessEqual(t, 0.26)
+            self.assertLess(seen_timeouts[-1], seen_timeouts[0])
+            self.assertLess(elapsed, 0.6)
+
+        asyncio.run(run())
+
+    def test_fetch_disconnected_error_exhausted_is_not_swallowed(self):
+        """M2: exhausted FetchDisconnectedError raises BusError in both wait>0 poll and own-message loop."""
+        async def run():
+            broker = _StubBroker()
+            log = _make_stub_log(broker, mock.AsyncMock(), timeout=0.15)
+
+            async def always_disconnected(batch, timeout=1.0):
+                await asyncio.sleep(0.03)
+                raise nats.js.errors.FetchDisconnectedError()
+
+            log._sub.fetch = always_disconnected
+
+            # Case 1: complete=True, pending=0, wait>0 (poll)
+            with self.assertRaises(BusError):
+                await log._fetch(0.05, True)
+
+            # Case 2: own-message loop must not swallow FetchDisconnectedError or call stream_info post-deadline
+            stream_info_mock = mock.AsyncMock()
+            log._js.stream_info = stream_info_mock
+            log._appended = 1
+            log._ack_seq[1] = 1
+            with self.assertRaises(BusError):
+                await log._fetch(0.0, False)
+            stream_info_mock.assert_not_awaited()
+
+        asyncio.run(run())
+
+    def test_open_fails_loudly_when_nats_client_lacks_pending_internals(self):
+        """M4: _open verifies _pending (list) and _pending_data_size (int) and raises BusError naming nats-py."""
+        fake_nc = SimpleNamespace(close=mock.AsyncMock(), jetstream=mock.Mock())
+        with mock.patch("pluto.bus.jetstream.server_available", return_value=True):
+            with mock.patch("nats.connect", new=mock.AsyncMock(return_value=fake_nc)):
+                with self.assertRaises(BusError) as ctx:
+                    JetStreamLog(url="nats://127.0.0.1:4222")
+        self.assertIn("nats-py", str(ctx.exception))
+        self.assertIn("_pending", str(ctx.exception))
+        fake_nc.close.assert_awaited_once()
+
+    def test_shutdown_waits_while_is_reconnecting_and_deletes_stream_after_consumer_not_found(self):
+        """L1: _shutdown waits through is_reconnecting even before _on_disconnect, and deletes stream if consumer is 404."""
+        async def run():
+            broker = _StubBroker()
+            log = _make_stub_log(broker, mock.AsyncMock(), timeout=2.0)
+            log._drop_on_close = True
+            log._sender = asyncio.create_task(asyncio.sleep(10))
+            # Simulate is_reconnecting=True while _connected is still set
+            broker.nc.is_reconnecting = True
+            broker.nc.is_connected = False
+            reconnected = False
+
+            async def finish_reconnect():
+                nonlocal reconnected
+                await asyncio.sleep(0.02)
+                await log._on_disconnect()
+                await asyncio.sleep(0.02)
+                broker.nc.is_reconnecting = False
+                broker.nc.is_connected = True
+                reconnected = True
+                await log._on_reconnect()
+
+            async def missing_consumer(stream, consumer):
+                self.assertTrue(reconnected)
+                raise nats.js.errors.NotFoundError(code=404, description="consumer not found")
+
+            log._js.delete_consumer = missing_consumer
+            task = asyncio.create_task(finish_reconnect())
+            failure = await log._shutdown()
+            await task
+
+            self.assertIsNone(failure)
+            log._js.delete_stream.assert_awaited_once_with("stubns")
+            broker.nc.close.assert_awaited_once()
+
+        asyncio.run(run())
 
 @nats_support.needs_server
 class JetStreamPermanentFailureTests(unittest.TestCase):
@@ -638,6 +1114,18 @@ class JetStreamTransientRetryTests(ZiplinePlutoFixture):
         self.assertEqual(raw_msgs, 1)
         self.assertEqual(raw_win, 60.0)
 
+    def test_attach_create_false_uses_existing_stream_duplicate_window(self):
+        """H3: create=False reads duplicate_window and max_age from stream_info and derives _window/_span."""
+        creator = JetStreamLog(drop_on_close=True, max_age=10.0)
+        self.addCleanup(creator.close)
+        self.assertEqual(creator._window, 10.0)
+        self.assertEqual(creator._span, 5.0)
+
+        attached = JetStreamLog(creator.namespace, create=False)
+        self.addCleanup(attached.close)
+        self.assertEqual(attached._window, 10.0)
+        self.assertEqual(attached._span, 5.0)
+
     def test_proxy_drop_mid_run_produces_identical_frame(self):
         # Baseline in-memory run
         alias_plain = "cancel_orders_{}".format(next(RUNS))
@@ -646,7 +1134,8 @@ class JetStreamTransientRetryTests(ZiplinePlutoFixture):
         ).frame()
 
         # Networked run through a TCP proxy that drops the connection mid-run
-        proxy = _DroppingTcpProxy("127.0.0.1", 4222, drop_after_client_bytes=8000)
+        parsed = urllib.parse.urlparse(DEFAULT_URL)
+        proxy = _DroppingTcpProxy(parsed.hostname or "127.0.0.1", parsed.port or 4222, drop_after_client_bytes=8000)
         proxy.start()
         self.addCleanup(proxy.stop)
 
@@ -674,12 +1163,21 @@ class JetStreamTransientRetryTests(ZiplinePlutoFixture):
         self.assertEqual(sorted(plain.columns), sorted(networked.columns))
         self.assertEqual(test_utils.frame_errors(plain, networked), [])
 
-    @unittest.skipUnless(os.path.exists(NATS_SERVER_BIN), "nats-server binary not found")
+    @unittest.skipUnless(NATS_SERVER_BIN and os.path.exists(NATS_SERVER_BIN), "nats-server binary not found")
     def test_server_restart_mid_run_recovers_all_messages(self):
-        store_dir = tempfile.mkdtemp(prefix="nats_restart_", dir=SCRATCH_ROOT)
-        self.addCleanup(lambda: shutil.rmtree(store_dir, ignore_errors=True))
+        store_dir = tempfile.mkdtemp(prefix="nats_restart_")
+        self.addCleanup(shutil.rmtree, store_dir, ignore_errors=True)
         port = _free_port()
         url = f"nats://127.0.0.1:{port}"
+        proc_ref: list[subprocess.Popen | None] = [None]
+
+        def stop_proc():
+            proc = proc_ref[0]
+            if proc is not None and proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=5)
+
+        self.addCleanup(stop_proc)
 
         def start_nats():
             proc = subprocess.Popen(
@@ -690,42 +1188,51 @@ class JetStreamTransientRetryTests(ZiplinePlutoFixture):
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline:
                 if server_available(url, timeout=0.2):
+                    proc_ref[0] = proc
                     return proc
                 time.sleep(0.05)
             proc.terminate()
+            proc.wait(timeout=5)
             raise RuntimeError("nats-server did not start in time")
 
         proc = start_nats()
-        try:
-            log = JetStreamLog(drop_on_close=False, url=url)
-            bus = LogBus(log)
-            seen = []
-            bus.subscribe("t", lambda d: seen.append(d.envelope.payload), start=Start.EARLIEST)
+        log = JetStreamLog(drop_on_close=False, url=url)
+        bus = LogBus(log)
 
-            for i in range(5):
-                bus.publish("t", b"%d" % i, type="t", logical_ts=i, producer_id="p", msg_id=f"m-{i}")
-            bus.run_until_idle()
-            self.assertEqual(seen, [b"0", b"1", b"2", b"3", b"4"])
+        def close_bus():
+            try:
+                bus.close()
+            except BusError:
+                pass
 
-            # Restart the real nats-server mid-run
-            proc.terminate()
-            proc.wait(timeout=5)
-            proc = start_nats()
+        self.addCleanup(close_bus)
+        seen = []
+        bus.subscribe("t", lambda d: seen.append(d.envelope.payload), start=Start.EARLIEST)
 
-            for i in range(5, 10):
-                bus.publish("t", b"%d" % i, type="t", logical_ts=i, producer_id="p", msg_id=f"m-{i}")
-            bus.run_until_idle()
-            self.assertEqual(seen, [b"%d" % i for i in range(10)])
-            bus.close()
-        finally:
-            if proc.poll() is None:
-                proc.terminate()
-                proc.wait(timeout=5)
+        for i in range(5):
+            bus.publish("t", b"%d" % i, type="t", logical_ts=i, producer_id="p", msg_id=f"m-{i}")
+        bus.run_until_idle()
+        self.assertEqual(seen, [b"0", b"1", b"2", b"3", b"4"])
 
-    @unittest.skipUnless(os.path.exists(NATS_SERVER_BIN), "nats-server binary not found")
+        # Publish messages in flight right as the server terminates, then publish more while the server is down.
+        for i in range(5, 10):
+            bus.publish("t", b"%d" % i, type="t", logical_ts=i, producer_id="p", msg_id=f"m-{i}")
+        proc.terminate()
+        proc.wait(timeout=5)
+        for i in range(10, 15):
+            bus.publish("t", b"%d" % i, type="t", logical_ts=i, producer_id="p", msg_id=f"m-{i}")
+        proc = start_nats()
+
+        for i in range(15, 20):
+            bus.publish("t", b"%d" % i, type="t", logical_ts=i, producer_id="p", msg_id=f"m-{i}")
+        bus.run_until_idle()
+        self.assertEqual(seen, [b"%d" % i for i in range(20)])
+        bus.close()
+
+    @unittest.skipUnless(NATS_SERVER_BIN and os.path.exists(NATS_SERVER_BIN), "nats-server binary not found")
     def test_reconnect_exhaustion_is_bounded_by_timeout(self):
-        store_dir = tempfile.mkdtemp(prefix="nats_exhaust_", dir=SCRATCH_ROOT)
-        self.addCleanup(lambda: shutil.rmtree(store_dir, ignore_errors=True))
+        store_dir = tempfile.mkdtemp(prefix="nats_exhaust_")
+        self.addCleanup(shutil.rmtree, store_dir, ignore_errors=True)
         port = _free_port()
         url = f"nats://127.0.0.1:{port}"
 
@@ -734,6 +1241,13 @@ class JetStreamTransientRetryTests(ZiplinePlutoFixture):
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+
+        def stop_proc():
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=5)
+
+        self.addCleanup(stop_proc)
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
             if server_available(url, timeout=0.2):
@@ -741,32 +1255,32 @@ class JetStreamTransientRetryTests(ZiplinePlutoFixture):
             time.sleep(0.05)
         else:
             proc.terminate()
+            proc.wait(timeout=5)
             self.fail("nats-server did not start in time")
 
-        try:
-            log = JetStreamLog(drop_on_close=False, url=url, timeout=0.6)
-            bus = LogBus(log)
-            bus.publish("t", b"before", type="t", logical_ts=0, producer_id="p")
-            bus.run_until_idle()
+        log = JetStreamLog(drop_on_close=False, url=url, timeout=0.6)
+        bus = LogBus(log)
 
-            proc.terminate()
-            proc.wait(timeout=5)
-
-            started = time.monotonic()
-            bus.publish("t", b"during-outage", type="t", logical_ts=1, producer_id="p")
-            with self.assertRaises(BusError) as ctx:
-                bus.run_until_idle()
-            elapsed = time.monotonic() - started
-            self.assertLess(elapsed, 4.0)
-            self.assertIn("0.6 s", str(ctx.exception))
+        def close_bus():
             try:
                 bus.close()
             except BusError:
                 pass
-        finally:
-            if proc.poll() is None:
-                proc.terminate()
-                proc.wait(timeout=5)
+
+        self.addCleanup(close_bus)
+        bus.publish("t", b"before", type="t", logical_ts=0, producer_id="p")
+        bus.run_until_idle()
+
+        proc.terminate()
+        proc.wait(timeout=5)
+
+        started = time.monotonic()
+        bus.publish("t", b"during-outage", type="t", logical_ts=1, producer_id="p")
+        with self.assertRaises(BusError) as ctx:
+            bus.run_until_idle()
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 4.0)
+        self.assertIn("0.6 s", str(ctx.exception))
 
 
 if __name__ == "__main__":
