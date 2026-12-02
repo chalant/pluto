@@ -97,13 +97,24 @@ The bus of a run can be a networked one: `StrategyManager(..., bus=SerializingBu
 (`pluto/bus/log.py`, `pluto/bus/jetstream.py`, a NATS server with JetStream; `STAGE2_BUS_PROGRESS.md`). On it the controller's
 phase ends when every expected `done` is in the log, not when the local bus is idle (`PhaseDriver` polls the bus, with a deadline
 of its own, `Controller(phase_timeout=...)`, that names the participant that did not answer); `publish` does not wait for the
-broker; the result of a run in one process is the in-memory result, exact (`tests/test_pluto_jetstream_run.py`). Components in
-other processes are not launched yet, though no component holds a direct Python reference to another anymore: `Controller(bus,
-behavior)` takes only the bus and its behavior (learning registered runtimes from the broker's `book` done and held positions
-from its `account` done); `StrategyManager` builds its own `BrokerParticipant`; `InMemoryControllableStub` takes a `Bus` (with
-a validated `.bus` compatibility bridge solely for the protected `tests/test_pluto_examples.py` harness) and builds its own
-`RuntimeEndpoint` at `Run`; `in_memory.BrokerStub` holds only its `RuntimeEndpoint` and fails cancel/stop calls locally with
-`NotImplementedError`; and `StreamMetrics` subscribes to `book.stream` on the bus (`tests/test_pluto_direct_calls.py`).
+broker; the result of a run in one process is the in-memory result, exact (`tests/test_pluto_jetstream_run.py`).
+Every append carries `Nats-Msg-Id: <log id>:<number>` against an explicit stream `duplicate_window` (`max(120 s, 4 x timeout)`,
+capped by `max_age`; read from `stream_info` when attaching with `create=False`), and `JetStreamLog` retries transient publish
+and read failures internally: a server outage of up to `timeout` s (default 30 s, aligned with nats-py reconnect attempts;
+every `read_new(wait=...)` call has one overall deadline of `timeout + max(0, wait)`, bounding each attempt to a short slice
+and abandoning stranded API requests immediately on disconnect so they retry after reconnect) and stream-unavailable responses
+(`NoStreamResponseError`, `ServiceUnavailableError`, `ServerError`) of up to `min(timeout, 5)` s, never resending past half
+the duplicate window. Permanent failures (`MaxPayloadError`, `BadRequestError`, `NotFoundError`, `json.JSONDecodeError`,
+`SlowConsumerError`, server `Permissions Violation`, auth/subject/header errors, a closed connection) fail fast; any failure
+that escapes `JetStreamLog` is a `BusError` (preserving `__cause__`), which `LogBus._read` latches permanently so the run
+aborts at the next bus call (`publish_with_retry` in `pluto/control/phases.py` only retries `PublishFailed`, which only
+`SeededFaultBus` raises, and never retries `LogBus` errors). Components in other processes are not launched yet, though no
+component holds a direct Python reference to another anymore: `Controller(bus, behavior)` takes only the bus and its behavior
+(learning registered runtimes from the broker's `book` done and held positions from its `account` done); `StrategyManager`
+builds its own `BrokerParticipant`; `InMemoryControllableStub` takes a `Bus` (with a validated `.bus` compatibility bridge
+solely for the protected `tests/test_pluto_examples.py` harness) and builds its own `RuntimeEndpoint` at `Run`;
+`in_memory.BrokerStub` holds only its `RuntimeEndpoint` and fails cancel/stop calls locally with `NotImplementedError`; and
+`StreamMetrics` subscribes to `book.stream` on the bus (`tests/test_pluto_direct_calls.py`).
 
 The in-process runtime runs its clock event synchronously (`running_behavior.Blocking`): its batch of orders is on the bus when
 its handler returns, and the `done` of the trade phase says how many orders it sent. A `NonBlocking` runtime would publish from
@@ -223,6 +234,7 @@ $ENV/bin/python -m pytest -p no:randomly tests
 | `tests/test_pluto_phase_order.py` | whole runs and the fake-book tests with three runtimes on buses that deliver the messages of a phase in a random order (seeded) and in the order of publication: the same frames, the same submitted orders (a run must not rely on S3 between producers) |
 | `tests/test_pluto_jetstream_run.py` | whole runs (`buy_and_hold`, `cancel_orders`, `dividends`) with the bus of the run on a NATS JetStream stream: the frame is the in-memory one, exact (skipped without a server; `PLUTO_NATS_URL` to point elsewhere) |
 | `tests/test_pluto_direct_calls.py` | `book.stream` wire codec round-trip for every `events.StreamEvent` variant (including `Expiry` with `order_id=None`), plus component isolation: controller, broker side, strategy runtime and metrics consumer built only from their own inputs and per-component `Bus` facades over `SerializingBus`, matching standard runs bit-for-bit with zero transitive cross-component references (with direct and closure negative controls) |
+| `tests/test_jetstream_retry.py` | JetStream failure classification, `Nats-Msg-Id` deduplication and `duplicate_window`, order error under async ack failures, disconnect `_pending` clearing, reconnect timeout budget, fast `BusError` on permanent failures, and full runs / restarts recovering from transient connection drops |
 
 Tolerance policy: **Pluto against the vendored Zipline is exact** (`rtol=0, atol=0`), on every
 common column of the five examples and of the scenarios; against the stored expected set

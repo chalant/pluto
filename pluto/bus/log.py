@@ -28,7 +28,7 @@ What differs from the in-memory bus (and from the interface's first draft, `plut
   message it reads (`PositionTooOld`), whatever its own retention. Limits must exceed what one bus publishes between two reads:
   the read-back of a message the stream already dropped is a `BusError`, not a silent loss. A bus that attaches late to a very
   long stream reads all of it before its first call returns, and the `Log` bounds that read (`JetStreamLog`: its `timeout`, 30 s
-  by default, per request), so a history too long for it is a `BusError`, not a slow start.
+  by default, for the whole read), so a history too long for it is a `BusError`, not a slow start.
 * Not here: the in-memory bus's `QueueFull` (a rule of the in-memory bus, `pluto.bus.__init__` S12); groups are in-process
   only (the members of a group share one reader); the payload is `bytes` (wrap the bus in `SerializingBus`).
 
