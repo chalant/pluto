@@ -83,14 +83,18 @@ phase ends when every expected `done` is in the log, not when the local bus is i
 of its own, `Controller(phase_timeout=...)`, that names the participant that did not answer); `publish` does not wait for the
 broker; the result of a run in one process is the in-memory result, exact (`tests/test_pluto_jetstream_run.py`).
 Every append carries `Nats-Msg-Id: <log id>:<number>` against an explicit stream `duplicate_window` (`max(120 s, 4 x timeout)`,
-capped by `max_age`), and `JetStreamLog` retries transient publish and read failures internally: a server outage of up to
-`timeout` s (default 30 s, aligned with nats-py reconnect attempts) and stream-unavailable responses (`NoStreamResponseError`,
-`ServiceUnavailableError`, `ServerError`) of up to `min(timeout, 5)` s, never resending past half the duplicate window.
-Permanent failures (`MaxPayloadError`, `BadRequestError`, `NotFoundError`, `json.JSONDecodeError`, `SlowConsumerError`,
-auth/subject/header errors, a closed connection) fail fast; any failure that escapes `JetStreamLog` is a `BusError` (preserving
-`__cause__`), which `LogBus._read` latches permanently so the run aborts at the next bus call (`publish_with_retry` in
-`pluto/control/phases.py` only retries `PublishFailed`, which only `SeededFaultBus` raises, and never retries `LogBus` errors).
-Components in other processes, and their registry, are not built yet.
+capped by `max_age`; read from `stream_info` when attaching with `create=False`), and `JetStreamLog` retries transient publish
+and read failures internally: a server outage of up to `timeout` s (default 30 s, aligned with nats-py reconnect attempts;
+every `read_new(wait=...)` call has one overall deadline of `timeout + max(0, wait)`, bounding each attempt to a short slice
+and abandoning stranded API requests immediately on disconnect so they retry after reconnect) and stream-unavailable responses
+(`NoStreamResponseError`, `ServiceUnavailableError`, `ServerError`) of up to `min(timeout, 5)` s, never resending past half
+the duplicate window. Permanent failures (`MaxPayloadError`, `BadRequestError`, `NotFoundError`, `json.JSONDecodeError`,
+`SlowConsumerError`, server `Permissions Violation`, auth/subject/header errors, a closed connection) fail fast; any failure
+that escapes `JetStreamLog` is a `BusError` (preserving `__cause__`), which `LogBus._read` latches permanently so the run
+aborts at the next bus call (`publish_with_retry` in `pluto/control/phases.py` only retries `PublishFailed`, which only
+`SeededFaultBus` raises, and never retries `LogBus` errors). Components in other processes, and their registry, are not built
+yet.
+
 Stage 1 supports only the in-process runtime that runs its clock event synchronously (`running_behavior.Blocking`): its batch
 of orders is on the bus when its handler returns, and the `done` of the trade phase says how many orders it sent. A
 `NonBlocking` runtime would publish from another thread, and a runtime in another process needs the networked bus (a later
