@@ -2,24 +2,18 @@ import pluto.assets.assets
 from pluto.broker_service import events, service
 from pluto.bus import Bus, Delivery, InMemoryBus
 from pluto.control import phases
-from pluto.control.processes import endpoint
+from pluto.control.controller import participants
 from pluto.setup import run_setup
 
 from pluto.coms.utils import conversions
-from pluto.interface.utils import service_access
 
-from protos import broker_pb2_grpc as brk_rpc
 from protos import broker_pb2
 
 
-_NOT_ON_THE_BUS = (
-    '{}: not implemented; the strategy manager takes what the runtimes send on the bus of the run'
-    ' (strategy.orders), and only a runtime in this process that runs its clock event'
-    ' synchronously (running_behavior.Blocking) is on it: a runtime in another process needs the networked bus'
-    ' (a later stage)')
-
-
-class StrategyManager(brk_rpc.BrokerServicer):
+class StrategyManager(object):
+    """The broker side of a run: the registry of the strategies, the book (``BrokerService``) and the participant that
+    answers the phases for them (``participants.BrokerParticipant``). It is built from its own inputs and the bus; what it
+    needs from the controller and the runtimes reaches it as messages."""
     def __init__(
             self,
             asset_finder: pluto.assets.assets.AssetFinder,
@@ -29,8 +23,7 @@ class StrategyManager(brk_rpc.BrokerServicer):
         # the bus of the run: the controller drives the run through it (pluto.control.phases)
         self._bus = InMemoryBus() if bus is None else bus
 
-        self._processes = {}
-        self._runtimes = {}
+        self._session_ids = []
 
         self._setup = stp
 
@@ -66,6 +59,9 @@ class StrategyManager(brk_rpc.BrokerServicer):
         self._newest = 0  # the newest step among them
         self._conflicting = []
 
+        # the broker side answers the phases on the bus of the run
+        self._participant = participants.BrokerParticipant(self._bus, self)
+
     @property
     def bus(self) -> Bus:
         return self._bus
@@ -82,9 +78,13 @@ class StrategyManager(brk_rpc.BrokerServicer):
     def max_leverage(self, value):
         self._setup.leverage = value
 
+    def attach_market(self, market):
+        """The market (the fill model of the simulated broker) the book fills its open orders against."""
+        self._service.attach_market(market)
+
     @property
     def session_ids(self):
-        return self._processes
+        return self._session_ids
 
     @property
     def broker_states(self):
@@ -101,18 +101,13 @@ class StrategyManager(brk_rpc.BrokerServicer):
                 ))
 
     def _check_session(self, session_id):
-        if session_id not in self._processes:
+        if session_id not in self._session_ids:
             raise PermissionError('access to this service is forbidden: unknown session {}'.format(session_id))
 
     def _on_orders(self, delivery: Delivery) -> None:
         envelope = delivery.envelope
         self._check_session(envelope.key)
         self.receive_orders(envelope.key, envelope.payload, envelope.msg_id, phases.step_of(envelope))
-
-    @service_access.framework
-    @service_access.per_session
-    def PlaceOrders(self, request_iterator, session_id):
-        raise NotImplementedError(_NOT_ON_THE_BUS.format('PlaceOrders'))
 
     def receive_orders(self, session_id, batch, msg_id=None, step=None):
         """The orders of a strategy's batch, kept in the order they were placed (``strategy.orders`` on the bus). A
@@ -182,32 +177,6 @@ class StrategyManager(brk_rpc.BrokerServicer):
 
         return conflicting
 
-    @service_access.framework
-    @service_access.per_session
-    def Stopped(self, request, session_id):
-        raise NotImplementedError(_NOT_ON_THE_BUS.format('Stopped'))
-
-    @service_access.framework
-    @service_access.per_session
-    def CancelAllOrdersForAsset(self, request, session_id):
-        raise NotImplementedError(
-            'CancelAllOrdersForAsset: not implemented; strategies cancel by relaying'
-            ' cancelled orders with their next batch (BrokerService.submit)')
-
-    @service_access.framework
-    @service_access.per_session
-    def CancelOrder(self, request, session_id):
-        raise NotImplementedError(
-            'CancelOrder: not implemented; strategies cancel by relaying'
-            ' cancelled orders with their next batch (BrokerService.submit)')
-
-    @service_access.framework
-    @service_access.per_session
-    def ExecuteCancelPolicy(self, request, session_id):
-        raise NotImplementedError(
-            'ExecuteCancelPolicy: not implemented; the strategy executes its cancel'
-            ' policy and relays the cancelled orders')
-
     def set_global_timestamp(self, ts):
         self._global_ts = ts
 
@@ -217,7 +186,7 @@ class StrategyManager(brk_rpc.BrokerServicer):
         placed them."""
         received = self._received_orders
 
-        return [order for process_id in self._processes for order in received.get(process_id, ())]
+        return [order for process_id in self._session_ids for order in received.get(process_id, ())]
 
     def received_orders(self, process_id) -> int:
         """The number of orders the strategy's batches of this tick had."""
@@ -228,19 +197,18 @@ class StrategyManager(brk_rpc.BrokerServicer):
         return self._received_batches.get(process_id, 0)
 
     def add_strategy(self, process):
+        """Takes the strategy of ``process`` (anything with a ``process_id``) into the run: the broker's ``done`` of
+        the book phase tells the controller the registered runtimes in registration order. All strategies must be
+        registered before tick 0 (mid-run registration is not supported). The runtime answers on the bus by itself
+        (it is built by whoever runs the strategy, from the bus)."""
         process_id = process.process_id
 
         self._service.set_strategy(process_id)
 
-        self._processes[process_id] = process
+        if process_id not in self._session_ids:
+            self._session_ids.append(process_id)
+
         self._broker_states[process_id] = broker_pb2.BrokerState()
-
-        # in process, the strategy's runtime is on this bus: it answers the phases and sends its orders back
-        self._runtimes[process_id] = endpoint.RuntimeEndpoint(self._bus, process)
-
-    def runtime(self, process_id) -> endpoint.RuntimeEndpoint:
-        """The endpoint of a strategy's runtime on the bus: what the runtime sends goes through it."""
-        return self._runtimes[process_id]
 
     def add_data_portal(self, calendar_name, data_portal):
         self._service.add_data_portal(calendar_name, data_portal)

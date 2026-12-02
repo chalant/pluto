@@ -1,6 +1,6 @@
 """The metrics are computed from the event stream of the book.
 
-``pluto.finance.metrics.consumer.StreamMetrics`` subscribes to the broker service, folds the stream into its own copy of
+``pluto.finance.metrics.consumer.StreamMetrics`` reads the stream the broker service publishes on the bus, folds it into its own copy of
 the book and reads it at the observation points (``events.Observed``): the harness (``StrategyTester.run``) feeds its
 tracker (``test_utils.TestMetricsTracker``) this way, and the equality tests (examples, oracle, scenarios) compare what
 it computes with Zipline's and with the stored results, exactly. Here: every run of the 5 examples and 21 scenarios is
@@ -16,10 +16,13 @@ import types
 import unittest
 from unittest import mock
 
+import logbook
 import pandas as pd
 
 from pluto import examples
 from pluto.broker_service import events, service, stream
+from pluto.bus import DeadLetter, Envelope, InMemoryBus
+from pluto.control import phases
 from pluto.finance.metrics import consumer as metrics_consumer
 from pluto.test_utils import test_utils
 
@@ -54,13 +57,21 @@ class _RecordingService(service.BrokerService):
 
 
 class _RecordedConsumer(metrics_consumer.StreamMetrics):
-    """The consumer the harness builds for the run, kept."""
+    """The consumer the harness builds for the run, kept; the consumers of ``twins`` (extra trackers) read the same bus."""
 
     created = []
+    twins = []
 
-    def __init__(self, *args):
-        super().__init__(*args)
+    def __init__(self, start_dt, capital, tracker):
+        super().__init__(start_dt, capital, tracker)
+        self._book = (start_dt, capital)
         self.created.append(self)
+
+    def subscribe(self, bus):
+        super().subscribe(bus)
+
+        for twin in self.twins:
+            _ExtraRevalue(*self._book, twin).subscribe(bus)
 
 
 class _ExtraRevalue(metrics_consumer.StreamMetrics):
@@ -89,18 +100,17 @@ def run_with_consumers(pluto_tempdir, name, environ, modules=ALL_MODULES):
     extra-revalue one, subscribed next to it (its tracker is built like the harness one, with the same arguments)."""
     _RecordingService.created.clear()
     _RecordedConsumer.created.clear()
+    _RecordedConsumer.twins.clear()
     extras = []
     original_init = test_utils.TestMetricsTracker.__init__
 
     def init(self, *args, **kwargs):
         original_init(self, *args, **kwargs)
 
-        [broker] = _RecordingService.created
         twin = test_utils.TestMetricsTracker.__new__(test_utils.TestMetricsTracker)
         original_init(twin, *args, **kwargs)
 
-        extra = _ExtraRevalue(broker.start_dt, broker.capital, twin)
-        broker.subscribe(extra)
+        _RecordedConsumer.twins.append(twin)
         extras.append(twin)
 
     with mock.patch.object(service, 'BrokerService', _RecordingService), \
@@ -190,7 +200,8 @@ class StreamMetricsRunTests(ZiplinePlutoFixture):
         alias = 'market_orders_{}'.format(next(RUNS))
         _RecordingService.created.clear()
 
-        with mock.patch.object(service, 'BrokerService', _RecordingService), \
+        with logbook.TestHandler() as log_handler, \
+                mock.patch.object(service, 'BrokerService', _RecordingService), \
                 mock.patch.object(test_utils.TestMetricsTracker, 'end_of_session', end_of_session):
             with self.assertRaises(metrics_consumer.MetricsError) as raised:
                 _run(self._pluto_tempdir, alias, self._environ, modules={alias: ALL_MODULES['market_orders']})
@@ -199,8 +210,13 @@ class StreamMetricsRunTests(ZiplinePlutoFixture):
         message = str(raised.exception)
         self.assertIn('metrics consumer', message)
         self.assertIn('RuntimeError: the tracker broke', message)
-        self.assertIsInstance(raised.exception.__cause__, RuntimeError)
-
+        # the failure crosses the bus as text (metrics.failed), so the error has no cause to chain; the consumer logged
+        # the traceback locally
+        self.assertIsNone(raised.exception.__cause__)
+        logged = [
+            r for r in log_handler.records
+            if r.channel == 'StreamMetrics' and r.exc_info is not None and 'RuntimeError: the tracker broke' in r.formatted_exception]
+        self.assertEqual(len(logged), 1, [(r.channel, r.message, r.formatted_exception) for r in log_handler.records])
         # it stopped at the tick of the failing read: five sessions started, five ended, nothing was published after
         # the observation point of the failing tick (the strategies did not run it, nothing was submitted)
         [broker] = _RecordingService.created
@@ -367,15 +383,18 @@ class _FailedConsumer(metrics_consumer.StreamMetrics):
 
 
 class HarnessTests(unittest.TestCase):
-    def _run(self, consumer_class):
-        broker = types.SimpleNamespace(start_dt=START, capital=CAPITAL, subscribe=lambda callback: None)
-        manager = types.SimpleNamespace(broker=broker)
+    def _run(self, consumer_class, *, broker_sequence=0, bus=None, phase_timeout=None):
+        manager = types.SimpleNamespace(
+            bus=InMemoryBus() if bus is None else bus,
+            broker=types.SimpleNamespace(sequence=broker_sequence),
+            attach_market=lambda market: None)
         # a loop without ticks: the controller is never driven, so nothing but the check after the loop can raise
-        loop = types.SimpleNamespace(start=lambda process: iter(()))
+        loop = types.SimpleNamespace(start=lambda process: iter(()), start_dt=START)
         benchmark_source = types.SimpleNamespace(daily_returns_series=pd.Series([0.0, 0.0]))
+        ctl_stub = None if phase_timeout is None else types.SimpleNamespace(phase_timeout=phase_timeout)
 
         with mock.patch.object(metrics_consumer, 'StreamMetrics', consumer_class), \
-                mock.patch.object(test_utils.controller, 'Controller', lambda *args: None):
+                mock.patch.object(test_utils.controller, 'Controller', lambda *args: ctl_stub):
             return test_utils.StrategyTester(None, None, 'strategy', manager).run(
                 loop, benchmark_source, [START, DT], None, None, CAPITAL, None)
 
@@ -384,9 +403,44 @@ class HarnessTests(unittest.TestCase):
         with self.assertRaisesRegex(metrics_consumer.MetricsError, 'failed at event 9 .*ValueError: the fold failed'):
             self._run(_FailedConsumer)
 
+    def test_an_incomplete_metrics_stream_on_non_networked_bus_raises_metrics_error(self):
+        with self.assertRaisesRegex(
+                metrics_consumer.MetricsError,
+                r'stopped at event 0 of the stream of the book \(expected 5\) \(bus is not networked'):
+            self._run(metrics_consumer.StreamMetrics, broker_sequence=5)
+
+    def test_an_incomplete_metrics_stream_times_out_within_phase_timeout(self):
+        class SilentNetworkedBus(InMemoryBus):
+            @property
+            def networked(self):
+                return True
+
+            def poll(self, timeout=0.0):
+                return False
+
+        with self.assertRaisesRegex(
+                metrics_consumer.MetricsError,
+                r'stopped at event 0 of the stream of the book \(expected 5\) \(timed out within 0\.05 s\)'):
+            self._run(metrics_consumer.StreamMetrics, broker_sequence=5, bus=SilentNetworkedBus(), phase_timeout=0.05)
+
+    def test_a_dead_lettered_book_stream_entry_fails_drain_at_once(self):
+        class DeadLetterNetworkedBus(InMemoryBus):
+            @property
+            def networked(self):
+                return True
+
+            def dead_letters(self):
+                env = Envelope('broker/book/s/1', phases.BOOK_STREAM_TOPIC, 's', 'BookEvent', 0, 1, 'broker', 10)
+                return (DeadLetter(env, 1, 3, 'RuntimeError', 'boom'),)
+
+        with self.assertRaisesRegex(
+                metrics_consumer.MetricsError,
+                r'stopped at event 0 of the stream of the book \(expected 5\) \(dead-lettered on book\.stream after 3 attempts: RuntimeError: boom\)'):
+            self._run(
+                metrics_consumer.StreamMetrics, broker_sequence=5, bus=DeadLetterNetworkedBus(), phase_timeout=60.0)
+
     def test_a_run_without_error_returns_the_tracker(self):
         self.assertIsInstance(self._run(metrics_consumer.StreamMetrics), test_utils.TestMetricsTracker)
-
 
 if __name__ == '__main__':
     unittest.main()

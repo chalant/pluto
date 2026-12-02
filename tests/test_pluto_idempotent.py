@@ -19,12 +19,12 @@ from pluto.bus import InMemoryBus, PublishFailed
 from pluto.control import phases
 from pluto.control.controller import controller, process_manager
 from pluto.finance.metrics import consumer
-from pluto.broker_service import events
+from pluto.broker_service import events, wire
 
 from protos import broker_pb2, clock_pb2, phases_pb2
 
 from tests.test_pluto_phase_participants import (
-    TS, FakeBehavior, FakeBroker, FakeProcess, _calendar, order_batch)
+    TS, FakeBehavior, FakeBroker, FakeProcess, _calendar, add_runtime, order_batch)
 from tests.test_pluto_phases import FakeParticipant, event
 
 LOG = logbook.Logger('test')
@@ -263,10 +263,8 @@ class ParticipantTests(unittest.TestCase):
         setup = types.SimpleNamespace(start=TS, capital=1000.0, data_frequency='minute', leverage=1.0)
         self.manager = process_manager.StrategyManager(None, setup, bus=self.bus)
         self.broker = self.manager.broker
-        self.controller = controller.Controller(self.manager, None, FakeBehavior(), consumer.StreamMetrics(TS, 1000.0, None))
-        self.process = FakeProcess('aaa')
-        self.process.manager = self.manager
-        self.manager.add_strategy(self.process)
+        self.controller = controller.Controller(self.bus, FakeBehavior())
+        self.process = add_runtime(self.manager, 'aaa')
         self.dones = []
         self.bus.subscribe(phases.DONES, lambda d: self.dones.append((d.envelope.msg_id, d.envelope.payload)))
 
@@ -396,9 +394,7 @@ class ReceiveOrdersTests(unittest.TestCase):
 
         setup = types.SimpleNamespace(start=TS, capital=1000.0, data_frequency='minute', leverage=1.0)
         self.manager = process_manager.StrategyManager(None, setup, bus=InMemoryBus())
-        self.process = FakeProcess('aaa')
-        self.process.manager = self.manager
-        self.manager.add_strategy(self.process)
+        self.process = add_runtime(self.manager, 'aaa')
 
     def receive(self, ts=TS, event_='trade event', n=1, step=None, orders=('o',)):
         self.manager.receive_orders('aaa', order_batch('aaa', ts, list(orders)), phases.orders_msg_id('aaa', event_, n), step)
@@ -507,15 +503,23 @@ class ReceiveOrdersTests(unittest.TestCase):
 
 class StreamTests(unittest.TestCase):
     def test_an_event_of_the_stream_delivered_again_is_folded_once(self):
-        # the book events do not travel on the bus (the broker service calls its subscribers), so the dedup is the
-        # sequence number of the stream: the metrics consumer skips a sequence it folded, observation point included
+        # the stream travels on the bus, which delivers at least once: the dedup is the sequence number of the stream,
+        # the metrics consumer skips a sequence it folded, observation point included (and does not even decode it)
         tracker = mock.Mock()
         metrics = consumer.StreamMetrics(TS, 1000.0, tracker)
+        bus = InMemoryBus()
+        metrics.subscribe(bus)
         first = events.StreamEvent('aaa', 1, 'XNYS', events.SessionStarted(TS))
         observed = events.StreamEvent('aaa', 2, 'XNYS', events.Observed(clock_pb2.SESSION_START, TS))
 
         for event_ in (first, observed, first, observed):
-            metrics(event_)
+            message = wire.to_message(event_)
+            bus.publish(
+                phases.BOOK_STREAM_TOPIC, message, type=phases.message_type(message), logical_ts=TS_NS,
+                producer_id=phases.BROKER_ID, phase=phases.BOOK.rank, key='aaa',
+                msg_id=phases.stream_msg_id('aaa', event_.sequence))
+
+        bus.run_until_idle()
 
         metrics.raise_if_failed()
         self.assertEqual(tracker.start_of_session.call_count, 1)

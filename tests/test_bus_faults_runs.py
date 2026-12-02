@@ -35,7 +35,7 @@ from pluto.finance.metrics import consumer
 from pluto.test_utils import test_utils
 from tests.pluto_scenarios import SCENARIO_MODULES
 from tests.test_pluto_examples import _run
-from tests.test_pluto_phase_participants import FakeBehavior, FakeBroker, FakeProcess, TS, _calendar
+from tests.test_pluto_phase_participants import FakeBehavior, FakeBroker, TS, _calendar, add_runtime
 from tests.test_pluto_zipline_oracle import ZiplinePlutoFixture
 
 from protos import clock_pb2
@@ -87,7 +87,7 @@ def _alarm(signum, frame):
 
 
 class FaultRunTests(ZiplinePlutoFixture):
-    def run_over(self, name, faults, seed):
+    def run_over(self, name, faults, seed, *, bus_cls=SeededFaultBus):
         """(frame, None) of a run over the fault bus, or (None, the exception) when it aborted. The bus it used is in
         `self.bus`. `faults` None: the plain `InMemoryBus` of the strategy manager."""
         alias = '{}_faults_{}'.format(name, next(RUNS))
@@ -96,9 +96,8 @@ class FaultRunTests(ZiplinePlutoFixture):
         args = dict(args, **overrides)
 
         def make_bus():
-            self.bus = SeededFaultBus(SerializingBus(InMemoryBus(), phases.codec()), seed, faults)
+            self.bus = bus_cls(SerializingBus(InMemoryBus(), phases.codec()), seed, faults)
             return self.bus
-
         original = phases.PhaseDriver
 
         def driver(bus, producer_id=phases.CONTROLLER_ID, timeout=None):
@@ -181,6 +180,75 @@ class FaultRunTests(ZiplinePlutoFixture):
                         # who did not answer: a participant (no done) or the runtime whose batch the manager never took
                         self.assertRegex(str(error), 'no done from|no batch of orders from')
 
+
+    def test_a_failing_metrics_consumer_raises_metrics_error_under_delayed_delivery(self):
+        for seed in (1, 2, 3):
+            with self.subTest(seed=seed):
+                calls = []
+                original = test_utils.TestMetricsTracker.end_of_session
+
+                def end_of_session(tracker, ts, calendar_name, ledger):
+                    calls.append(ts)
+                    if len(calls) == 5:
+                        raise RuntimeError('delayed tracker failure')
+                    return original(tracker, ts, calendar_name, ledger)
+
+                with mock.patch.object(test_utils.TestMetricsTracker, 'end_of_session', end_of_session):
+                    frame, error = self.run_over(
+                        'buy_and_hold',
+                        FaultConfig(release_on_poll=True, delay=0.5, max_delay=20),
+                        seed)
+
+                self.assertIsNone(frame)
+                self.assertIsInstance(error, consumer.MetricsError, repr(error))
+                self.assertIn('RuntimeError: delayed tracker failure', str(error))
+                self.assertIn(FaultKind.DELAYED, {fault.kind for fault in self.bus.fault_log()})
+
+    def test_a_delayed_final_observed_is_drained_before_returning_the_frame(self):
+        baseline = self.baseline('buy_and_hold')
+
+        class DelayBookStreamBus(SeededFaultBus):
+            """Delays only ``book.stream`` (simulating a lagging metrics consumer while phases complete immediately),
+            keeping per-producer ``seq`` monotone across all topics on the inner bus."""
+
+            def publish(self, topic, payload, **kwargs):
+                if topic != phases.BOOK_STREAM_TOPIC:
+                    producer_id = kwargs['producer_id']
+                    seq = kwargs.get('seq')
+                    assigned = self._seq.get(producer_id, 0) + 1 if seq is None else seq
+                    if seq is None:
+                        kwargs = dict(kwargs, seq=assigned)
+                    receipt = self._inner.publish(topic, payload, **kwargs)
+                    self._logged(topic, receipt)
+                    if seq is None:
+                        self._seq[producer_id] = assigned
+                    return receipt
+                return super().publish(topic, payload, **kwargs)
+
+        for seed in (1, 2, 3):
+            with self.subTest(seed=seed):
+                caught_behind = []
+                original_drain = test_utils._drain_metrics
+
+                def spy_drain(bus, metrics, target_sequence, timeout):
+                    caught_behind.append((metrics.replica.sequence, target_sequence))
+                    return original_drain(bus, metrics, target_sequence, timeout)
+
+                with mock.patch.object(test_utils, '_drain_metrics', spy_drain):
+                    frame, error = self.run_over(
+                        'buy_and_hold',
+                        FaultConfig(release_on_poll=True, delay=1.0, max_delay=50),
+                        seed,
+                        bus_cls=DelayBookStreamBus)
+
+                self.assert_identical(baseline, frame, error, {FaultKind.DELAYED})
+                self.assertTrue(
+                    any(f.kind is FaultKind.DELAYED and f.topic == phases.BOOK_STREAM_TOPIC
+                        for f in self.bus.fault_log()))
+                # at loop end, the final book.stream event(s) were still delayed in the bus and had to be drained
+                self.assertEqual(len(caught_behind), 1)
+                self.assertLess(caught_behind[0][0], caught_behind[0][1])
+
     @staticmethod
     def modes(name):
         """(mode, release_on_poll, seeds) to run for a run: the networked mode waits for its deadline when a participant is
@@ -212,14 +280,12 @@ class FakeBookRunTests(unittest.TestCase):
         with mock.patch.object(process_manager.service, 'BrokerService', FakeBroker):
             setup = types.SimpleNamespace(start=TS, capital=1000.0, data_frequency='minute', leverage=1.0)
             manager = process_manager.StrategyManager(None, setup, bus=bus)
-            ctl = controller.Controller(manager, None, FakeBehavior(), consumer.StreamMetrics(TS, 1000.0, None), phase_timeout=DEADLINE)
+            ctl = controller.Controller(bus, FakeBehavior(), phase_timeout=DEADLINE)
             processes = []
 
             for process_id in ('zzz', 'aaa', 'mmm'):
-                process = FakeProcess(process_id)
-                process.manager = manager
+                process = add_runtime(manager, process_id)
                 process.batches = 2 if process_id == 'zzz' else 1
-                manager.add_strategy(process)
                 processes.append(process)
 
             for ts, evt, calendars in TICKS:

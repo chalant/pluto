@@ -9,13 +9,13 @@ import pandas as pd
 from zipline.assets import Equity, ExchangeInfo
 from zipline.finance.order import Order
 
+from pluto.broker_service import events, wire
 from pluto.bus import InMemoryBus
 from pluto.coms.utils import conversions
 from pluto.control import phases
-from pluto.control.controller import controller, participants, process_manager
-from pluto.control.processes import in_memory
+from pluto.control.controller import controller, process_manager
+from pluto.control.processes import endpoint, in_memory
 from pluto.finance.metrics import consumer
-from pluto.interface.utils import service_access
 
 from protos import broker_pb2, clock_pb2, phases_pb2
 
@@ -43,6 +43,13 @@ class FakeBroker(object):
 
     def attach_market(self, market):
         pass
+
+    @property
+    def calendar_names(self):
+        return ('XNYS', 'XLON')
+
+    def held_sids(self, calendar_name):
+        return []
 
     def get_ledger(self, calendar_name):
         return self.ledger
@@ -76,10 +83,10 @@ class FakeBroker(object):
 
 
 class FakeBehavior(object):
-    def get_last_sale_prices(self, ts, manager, signals):
+    def get_last_sale_prices(self, ts, held, signals):
         return {cal.name: PRICES[cal.name] for _, _, cal in signals}
 
-    def ingest_all_data(self, ts, manager, signals):
+    def ingest_all_data(self, ts, signals):
         pass
 
 
@@ -135,11 +142,20 @@ class FakeProcess(object):
             ts = phases.pandas_timestamp(event.timestamp) if self.batch_ts is None else self.batch_ts
             ids = ['order-' + self.process_id] if self.order_ids is None else self.order_ids
 
-            self.manager.runtime(self.process_id).send_orders(order_batch(self.process_id, ts, ids))
+            self.endpoint.send_orders(order_batch(self.process_id, ts, ids))
 
             for batch in range(2, self.batches + 1):  # more than one batch per clock event: distinct orders
-                self.manager.runtime(self.process_id).send_orders(
+                self.endpoint.send_orders(
                     order_batch(self.process_id, ts, ['{}-batch{}'.format(i, batch) for i in ids]))
+
+
+def add_runtime(manager, process_id):
+    """A fake runtime on the bus of ``manager`` (built from the bus and its own calls, as a runtime's side builds its
+    endpoint) that the manager took in."""
+    process = FakeProcess(process_id)
+    process.endpoint = endpoint.RuntimeEndpoint(manager.bus, process_id, process.clock_event, process.account_update)
+    manager.add_strategy(process)
+    return process
 
 
 class FaultyBus(InMemoryBus):
@@ -182,16 +198,11 @@ class RunTests(unittest.TestCase):
         setup = types.SimpleNamespace(start=TS, capital=1000.0, data_frequency='minute', leverage=1.0)
         self.manager = process_manager.StrategyManager(None, setup, bus=self.bus)
         self.broker = self.manager.broker
-        # a consumer of the stream of the book (the fake has none): the controller checks it after the book phase
-        self.metrics = consumer.StreamMetrics(TS, 1000.0, None)
-        self.controller = controller.Controller(
-            self.manager, None, FakeBehavior(), self.metrics)
+        # the controller is built from the bus and the behavior only
+        self.controller = controller.Controller(self.bus, FakeBehavior())
 
     def add_process(self, process_id):
-        process = FakeProcess(process_id)
-        process.manager = self.manager
-        self.manager.add_strategy(process)
-        return process
+        return add_runtime(self.manager, process_id)
 
     def tick(self, evt=clock_pb2.BAR, calendars=('XNYS',)):
         signals = [(TS, evt, _calendar(name)) for name in calendars]
@@ -205,6 +216,14 @@ class RunTests(unittest.TestCase):
         self.tick()
 
         self.assertEqual(self.broker.calls[-1], ('submit', ['order-zzz', 'order-aaa', 'order-mmm']))
+
+    def test_tick_zero_with_no_signals_learns_registered_runtimes_from_book_done(self):
+        for process_id in ('zzz', 'aaa', 'mmm'):
+            self.add_process(process_id)
+
+        self.controller.clock_update(TS, clock_pb2.SESSION_START, [])
+
+        self.assertEqual(self.broker.calls, [('submit', ['order-zzz', 'order-aaa', 'order-mmm'])])
 
     def test_a_runtime_that_sends_no_batch_aborts_the_run(self):
         self.add_process('aaa').sends = False
@@ -295,15 +314,18 @@ class RunTests(unittest.TestCase):
 
         self.assertEqual(self.broker.calls[-1], ('submit', []))
 
-    def test_a_runtime_in_another_process_is_not_supported_yet(self):
-        # PlaceOrders and Stopped over gRPC are not on the bus: they say so instead of leaving the run
-        # to abort on a missing done
-        self.add_process('aaa')
-        context = in_memory.FakeContext(service_access._metadata + (('session_id', 'aaa'),))
+    def test_what_a_runtime_in_this_process_cannot_do_over_the_bus_says_so(self):
+        # the cancel and stop calls of the runtime's broker stub are not on the bus: they say so, locally, instead of
+        # leaving the run to abort on a missing done (the stub holds nothing of the broker side to call)
+        stub = in_memory.BrokerStub(None, 'aaa')
 
-        for name in ('PlaceOrders', 'Stopped'):
-            with self.assertRaisesRegex(NotImplementedError, r'{}: .*networked bus'.format(name)):
-                getattr(self.manager, name)(iter(()), context)
+        for method, text in (
+                ('Stopped', r'Stopped: .*networked bus'),
+                ('CancelOrder', r'CancelOrder: .*relaying'),
+                ('CancelAllOrdersForAsset', r'CancelAllOrdersForAsset: .*relaying'),
+                ('ExecuteCancelPolicy', r'ExecuteCancelPolicy: .*relays')):
+            with self.subTest(method=method), self.assertRaisesRegex(NotImplementedError, text):
+                getattr(stub, method)(None, ())
 
     def test_a_tick_with_two_signals_runs_the_book_phase_per_signal(self):
         signals = [
@@ -326,12 +348,27 @@ class RunTests(unittest.TestCase):
 
     def test_a_failed_metrics_consumer_stops_the_run_after_the_book_phase_of_the_tick(self):
         process = self.add_process('aaa')
-        self.metrics.error = ValueError('the tracker broke')
-        self.metrics.error_sequence = 7
+
+        # a metrics consumer on the bus whose tracker breaks; the fake book writes nothing, so a stream event stands in
+        # for the book phase's last write
+        tracker = mock.Mock()
+        tracker.end_of_session.side_effect = ValueError('the tracker broke')
+        metrics = consumer.StreamMetrics(TS, 1000.0, tracker)
+        metrics.subscribe(self.bus)
+
+        def write_observed(delivery):
+            event = wire.to_message(events.StreamEvent(
+                'aaa', 1, 'XNYS', events.Observed(clock_pb2.SESSION_END, TS)))
+            self.bus.publish(
+                phases.BOOK_STREAM_TOPIC, event, type=phases.message_type(event), logical_ts=TS.value,
+                producer_id=phases.BROKER_ID, phase=phases.BOOK.rank, key='aaa', msg_id='stream-1',
+                correlation_id=delivery.envelope.correlation_id)
+
+        self.bus.subscribe(phases.BOOK.topic, write_observed)
 
         with self.assertRaisesRegex(
                 consumer.MetricsError,
-                r'the metrics consumer failed at event 7 of the stream of the book: ValueError: the tracker broke'):
+                r'the metrics consumer failed at event 1 of the stream of the book: ValueError: the tracker broke'):
             self.tick(clock_pb2.SESSION_END)
 
         # the book phase ran in full; the strategies did not run, nothing was submitted
@@ -406,11 +443,8 @@ class NetworkedSubmitTests(unittest.TestCase):
         setup = types.SimpleNamespace(start=TS, capital=1000.0, data_frequency='minute', leverage=1.0)
         self.manager = process_manager.StrategyManager(None, setup, bus=self.bus)
         self.broker = self.manager.broker
-        process = FakeProcess('aaa')
-        process.manager = self.manager
-        self.manager.add_strategy(process)
+        add_runtime(self.manager, 'aaa')
         self.manager.set_global_timestamp(TS)
-        participants.BrokerParticipant(self.bus, self.manager)
         self.dones = []
         self.bus.subscribe(phases.SUBMIT.done_topic, lambda delivery: self.dones.append(delivery.envelope.payload))
 
@@ -503,9 +537,7 @@ class RuntimeEndpointTests(unittest.TestCase):
         bus = InMemoryBus()
         setup = types.SimpleNamespace(start=TS, capital=1000.0, data_frequency='minute', leverage=1.0)
         manager = process_manager.StrategyManager(None, setup, bus=bus)
-        process = FakeProcess('aaa')
-        process.manager = manager
-        manager.add_strategy(process)
+        process = add_runtime(manager, 'aaa')
         dones = []
         bus.subscribe(phases.TRADE.done_topic, lambda delivery: dones.append(delivery.envelope.payload))
         clock = clock_pb2.ClockEvent(timestamp=phases.proto_timestamp(TS), event=clock_pb2.BAR)
@@ -542,8 +574,6 @@ class ParticipantTests(unittest.TestCase):
         setup = types.SimpleNamespace(start=TS, capital=1000.0, data_frequency='minute', leverage=1.0)
         manager = process_manager.StrategyManager(None, setup, bus=self.bus)
         self.broker = manager.broker
-
-        participants.BrokerParticipant(self.bus, manager)
         self.driver = phases.PhaseDriver(self.bus)
 
     def signal(self, evt, calendar_name='XNYS'):

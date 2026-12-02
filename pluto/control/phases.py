@@ -27,6 +27,25 @@ a ``done`` has the rank of its phase plus ``DONE_AFTER``. Data between participa
 (``strategy.account.<process id>``: the broker state for a runtime, ``strategy.orders``, key the process id: what the
 runtime sends back), with the rank of the phase that makes them.
 
+No component reads another's objects or state: what one needs of another it is told on the bus. Besides the phases:
+
+* ``book.stream`` (key: the strategy id): the stream of the book, one ``BookEvent`` (``protos/book.proto``,
+  ``pluto.broker_service.wire``) per write the broker service made, with its sequence number; id ``stream_msg_id``, rank of
+  the phase that made the write (book or submit). The metrics consumer folds it into its own copy of the book. A copy of an
+  event is dropped by its sequence number;
+* ``metrics.failed``: the metrics consumer says that it failed (``MetricsFailed``) and the controller, which subscribes,
+  stops a simulated run after the book phase of the tick when the consumer runs in the same process on an undelayed bus,
+  or on the first tick after ``metrics.failed`` is read otherwise (live: an alert, the consumer replays from its
+  position);
+* the broker's ``done`` of the ``book`` phase carries the registered strategy runtimes in registration order
+  (``PhaseDone.runtimes``): the controller drives ``book`` with only the broker expected, takes the runtime list from
+  that ``done``, and expects a ``done`` from each in the ``account`` and ``trade`` phases (no separate registry topic
+  or ``Start.EARLIEST`` replay);
+* the broker's ``done`` of the ``account`` phase carries what its book holds (``PhaseDone.held``, per calendar): the
+  controller prices those positions at the next tick (read before the book writes of that tick, as the book was read
+  before this protocol; a fresh run starts with an empty book, so tick 0 prices nothing — state recovery must supply
+  initial held positions in its startup handshake).
+
 What a message may rely on. A run must give the same result on any legal run of the bus: the messages of one
 ``(logical_ts, phase)`` from different producers may reach a reader in any order, and a reader may deliver in the order of
 the log instead of S3 (``tests/test_pluto_phase_order.py`` runs whole runs and the fake-book runs on buses that do both). So
@@ -67,7 +86,7 @@ accepted under its id, a copy of a batch that differs from it, a batch of a clos
 copy would be older than the window), and the states a runtime is sent twice with other content (the first one wins: the broker
 publishes them itself).
 
-Payloads are protobuf messages (``protos/clock.proto``, ``broker.proto``, ``phases.proto``), so ``codec()`` serialises every
+Payloads are protobuf messages (``protos/clock.proto``, ``broker.proto``, ``phases.proto``, ``book.proto``), so ``codec()`` serialises every
 one of them.
 """
 import time
@@ -81,7 +100,7 @@ from google.protobuf.message import Message
 
 from pluto.bus import Bus, Delivery, Envelope, ProtobufCodec, PublishFailed
 
-from protos import broker_pb2, clock_pb2, phases_pb2
+from protos import book_pb2, broker_pb2, clock_pb2, phases_pb2
 
 
 class Phase(NamedTuple):
@@ -126,6 +145,15 @@ def orders_msg_id(process_id: str, event_id: str, n: int) -> str:
     return '{}/orders/{}/{}'.format(process_id, event_id, n)
 
 
+def stream_msg_id(strategy_id: str | None, sequence: int) -> str:
+    """The id of the event ``sequence`` of the stream of the book of a strategy."""
+    return 'broker/book/{}/{}'.format('' if strategy_id is None else strategy_id, sequence)
+
+
+def metrics_failed_msg_id(sequence: int) -> str:
+    """The id of the failure report of the metrics consumer at event ``sequence`` of the stream."""
+    return 'metrics/failed/{}'.format(sequence)
+
 # the dones of every phase
 DONES = 'phase.done.>'
 # a done is dispatched right after the messages of its phase
@@ -145,9 +173,12 @@ PUBLISH_ATTEMPTS = 10
 COPY_WINDOW = 64
 
 ORDERS_TOPIC = 'strategy.orders'
+BOOK_STREAM_TOPIC = 'book.stream'
+METRICS_FAILED_TOPIC = 'metrics.failed'
 
 CONTROLLER_ID = 'controller'
 BROKER_ID = 'broker'
+METRICS_ID = 'metrics'
 
 
 def account_topic(process_id: str) -> str:
@@ -163,7 +194,9 @@ def message_types() -> dict[str, type]:
         phases_pb2.SignalEvent,
         phases_pb2.AccountEvent,
         phases_pb2.PhaseDone,
-        phases_pb2.SubmitEvent)}
+        phases_pb2.SubmitEvent,
+        phases_pb2.MetricsFailed,
+        book_pb2.BookEvent)}
 
 
 def codec() -> ProtobufCodec:
@@ -263,10 +296,14 @@ def publish_done(
         orders: int = 0,
         batches: int = 0,
         error: str = '',
+        held: Iterable[phases_pb2.HeldPositions] = (),
+        runtimes: Iterable[str] = (),
         *,
         answers: Envelope) -> None:
     """Says that ``participant`` finished its work of ``phase`` at ``logical_ts``, or failed (``error``). ``orders`` and
-    ``batches`` are the number of orders, and of batches of orders, a runtime sent in the trade phase. ``answers`` is the
+    ``batches`` are the number of orders, and of batches of orders, a runtime sent in the trade phase; ``held`` what the book
+    holds, which the broker says in its done of the account phase; ``runtimes`` the registered runtime ids in registration
+    order, which the broker says in its done of the book phase. ``answers`` is the
     event answered: the id of the done derives from its id, so a done published again (a retry) is the same message and the
     done of another event is not, and the done carries its step.
 
@@ -277,7 +314,13 @@ def publish_done(
             bus,
             phase.done_topic,
             phases_pb2.PhaseDone(
-                phase=phase.topic, participant=participant, orders=orders, batches=batches, error=error),
+                phase=phase.topic,
+                participant=participant,
+                orders=orders,
+                batches=batches,
+                error=error,
+                held=held,
+                runtimes=runtimes),
             msg_id=done_msg_id(participant, answers.msg_id),
             correlation_id=answers.correlation_id,
             type=message_type(phases_pb2.PhaseDone),
@@ -324,7 +367,6 @@ def report(
     else:
         publish_done(bus, phase, logical_ts, participant, answers=answers)
 
-
 class PhaseDriver(object):
     """The controller's side of the lock-step: publishes a phase event and checks the dones of the phase.
 
@@ -354,6 +396,11 @@ class PhaseDriver(object):
 
         bus.subscribe(DONES, self._on_done)
         bus.subscribe(ORDERS_TOPIC, self._on_orders, rank=1)
+
+    @property
+    def timeout(self) -> float | None:
+        """Deadline in seconds for networked phase waits (``None``: no deadline)."""
+        return self._timeout
 
     def _on_done(self, delivery: Delivery) -> None:
         """Collects a done, once. A done is the same message however often it is delivered or published (its id derives
@@ -479,6 +526,10 @@ class PhaseDriver(object):
         if problems:
             raise PhaseError('{} at {}: {}'.format(
                 phase.topic, pd.Timestamp(logical_ts, tz='UTC'), '; '.join(problems)))
+
+    def done_of(self, phase: Phase, participant: str) -> phases_pb2.PhaseDone | None:
+        """The done ``participant`` said in the last drive of ``phase`` that was accepted (None: none was)."""
+        return self._accepted.get(phase.topic, {}).get(participant)
 
     def _on_orders(self, delivery: Delivery) -> None:
         envelope = delivery.envelope

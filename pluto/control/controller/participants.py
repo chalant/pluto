@@ -1,18 +1,22 @@
-"""The controller side participants of a run: they subscribe to the phase events (``pluto.control.phases``) and do what the
-controller called them for before the bus; each says ``done`` when its work of the phase is done.
+"""The broker side participant of a run: it subscribes to the phase events (``pluto.control.phases``) and does what the
+controller called the book for before the bus; it says ``done`` when its work of a phase is done.
 
-``BrokerParticipant`` is the broker side: the book (``BrokerService``) and the strategy registry (``StrategyManager``).
-The metrics are not a phase: a consumer of the stream of the book computes them (``pluto.finance.metrics.consumer``);
-the book phase tells the stream where a reader may read (``BrokerService.observe``).
+``BrokerParticipant`` is the broker side: the book (``BrokerService``) and the strategy registry (``StrategyManager``,
+which builds it: the broker side is built from its own inputs and the bus). Every write of the book is published on
+``book.stream`` as it is made (``pluto.broker_service.wire``). The metrics are not a phase: a consumer of that stream
+computes them (``pluto.finance.metrics.consumer``); the book phase tells the stream where a reader may read
+(``BrokerService.observe``). The ``done`` of its account phase says what the book holds, which the controller prices at
+the next tick.
 """
 import logbook
 import pandas as pd
 
+from pluto.broker_service import events, wire
 from pluto.bus import Bus, Delivery
 from pluto.coms.utils import conversions
 from pluto.control import phases
-from pluto.control.controller import process_manager
 
+from protos import phases_pb2
 from protos.clock_pb2 import (
     BAR,
     TRADE_END,
@@ -25,10 +29,18 @@ log = logbook.Logger('Participants')
 
 
 class BrokerParticipant(object):
-    def __init__(self, bus: Bus, manager: process_manager.StrategyManager):
+    def __init__(self, bus: Bus, manager):
+        """
+        Parameters
+        ----------
+        manager: pluto.control.controller.process_manager.StrategyManager
+        """
         self._bus = bus
         self._manager = manager
         self._broker = broker = manager.broker
+
+        # the phase event being handled and its phase: what the writes of the book it makes are published as
+        self._writing = None
 
         # the submit event that is waiting for the batches of orders it names (networked bus), if any
         self._waiting = None
@@ -38,11 +50,34 @@ class BrokerParticipant(object):
         self._dead = []
         self._letters_seen = 0
 
+        broker.subscribe(self._publish_write)
+
         bus.subscribe(phases.BOOK.topic, self._on_book)
         bus.subscribe(phases.ACCOUNT.topic, self._on_account)
         bus.subscribe(phases.SUBMIT.topic, self._on_submit)
         # rank 1: after the manager's own subscription took the batch
         bus.subscribe(phases.ORDERS_TOPIC, self._on_orders_arrived, rank=1)
+
+    def _publish_write(self, stream_event: events.StreamEvent) -> None:
+        """A write of the book, as the broker service makes it: published on ``book.stream`` with the phase of the event
+        being handled (book or submit), with the id its sequence number gives it."""
+        if self._writing is None:
+            raise RuntimeError('book write outside a phase handler')
+        phase, envelope = self._writing
+        message = wire.to_message(stream_event)
+        strategy_id = stream_event.strategy_id
+
+        phases.publish_with_retry(
+            self._bus,
+            phases.BOOK_STREAM_TOPIC,
+            message,
+            msg_id=phases.stream_msg_id(strategy_id, stream_event.sequence),
+            correlation_id=envelope.correlation_id,
+            type=phases.message_type(message),
+            logical_ts=envelope.logical_ts,
+            producer_id=phases.BROKER_ID,
+            phase=phase.rank,
+            key='' if strategy_id is None else strategy_id)
 
     def _on_book(self, delivery: Delivery) -> None:
         envelope = delivery.envelope
@@ -50,19 +85,31 @@ class BrokerParticipant(object):
         if not self._handled.first(phases.step_of(envelope), envelope.msg_id):
             return  # a copy of the book event: the book is written once (revalue compounds returns)
 
-        phases.report(
-            self._bus,
-            phases.BOOK,
-            envelope.logical_ts,
-            phases.BROKER_ID,
-            lambda: self._book(envelope.payload),
-            log,
-            answers=envelope)
+        self._writing = (phases.BOOK, envelope)
+        try:
+            try:
+                runtimes = self._book(envelope.payload)
+            except Exception as e:
+                phases.fail(self._bus, phases.BOOK, envelope.logical_ts, phases.BROKER_ID, e, log, answers=envelope)
+            else:
+                phases.publish_done(
+                    self._bus,
+                    phases.BOOK,
+                    envelope.logical_ts,
+                    phases.BROKER_ID,
+                    runtimes=runtimes,
+                    answers=envelope)
+        finally:
+            self._writing = None
 
-    def _book(self, event) -> None:
+    def _book(self, event) -> tuple[str, ...]:
         """The writes of the book for one signal, in the order the controller made them. The book is brought up to
         date (``revalue``) where the metrics are read (by the consumer of the stream, from its own copy), and the stream
-        is told that it may read (``observe``): these are the last calls of the phase."""
+        is told that it may read (``observe``): these are the last calls of the phase. Returns the registered runtime
+        ids in registration order for the book done."""
+        if not event.HasField('signal'):
+            return tuple(self._manager.session_ids)
+
         broker = self._broker
         signal = event.signal
         calendar_name = signal.calendar_name
@@ -100,22 +147,28 @@ class BrokerParticipant(object):
             broker.revalue(calendar_name)
             broker.observe(calendar_name, evt, cts)
 
+        return tuple(self._manager.session_ids)
+
     def _on_account(self, delivery: Delivery) -> None:
         envelope = delivery.envelope
 
         if not self._handled.first(phases.step_of(envelope), envelope.msg_id):
             return  # a copy of the account event: the states are sent once
 
-        phases.report(
-            self._bus,
-            phases.ACCOUNT,
-            envelope.logical_ts,
-            phases.BROKER_ID,
-            lambda: self._account(envelope.payload, envelope.logical_ts, envelope),
-            log,
-            answers=envelope)
+        try:
+            held = self._account(envelope.payload, envelope.logical_ts, envelope)
+        except Exception as e:
+            phases.fail(self._bus, phases.ACCOUNT, envelope.logical_ts, phases.BROKER_ID, e, log, answers=envelope)
+        else:
+            phases.publish_done(
+                self._bus,
+                phases.ACCOUNT,
+                envelope.logical_ts,
+                phases.BROKER_ID,
+                held=held,
+                answers=envelope)
 
-    def _account(self, event, logical_ts, envelope) -> None:
+    def _account(self, event, logical_ts, envelope) -> list[phases_pb2.HeldPositions]:
         """The broker state of each strategy, in registration order: its fills (collected from the book's stream since
         the last tick) and the last sale prices of the tick, sent on the strategy's own topic."""
         manager = self._manager
@@ -144,6 +197,11 @@ class BrokerParticipant(object):
                 producer_id=phases.BROKER_ID,
                 phase=phases.ACCOUNT.rank,
                 key=process_id)
+
+        # what the book holds now: the book phases of the tick are done, and the positions change only in them
+        return [
+            phases_pb2.HeldPositions(calendar_name=name, sids=self._broker.held_sids(name))
+            for name in self._broker.calendar_names]
 
     def _count_problems(self, announced) -> list[str]:
         """Each runtime announced how many orders, in how many batches, it sent in the tick (in the submit event, the
@@ -231,9 +289,13 @@ class BrokerParticipant(object):
 
         self._waiting = None
         dead, self._dead = self._dead, []
-        phases.report(
-            self._bus, phases.SUBMIT, envelope.logical_ts, phases.BROKER_ID, lambda: self._submit(announced, dead), log,
-            answers=envelope)
+        self._writing = (phases.SUBMIT, envelope)
+        try:
+            phases.report(
+                self._bus, phases.SUBMIT, envelope.logical_ts, phases.BROKER_ID, lambda: self._submit(announced, dead), log,
+                answers=envelope)
+        finally:
+            self._writing = None
 
     def _submit(self, announced, dead) -> None:
         """The orders the strategies sent in this tick reach the book, by strategy in registration order; then the

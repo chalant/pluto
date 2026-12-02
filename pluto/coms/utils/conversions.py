@@ -1,4 +1,4 @@
-from pandas import Timestamp
+from pandas import Timestamp, isna
 
 from google.protobuf import timestamp_pb2 as pr_ts
 
@@ -72,6 +72,10 @@ _zp_asset_types = {
 }
 
 
+def _opt_proto_timestamp(dt):
+    return None if dt is None or isna(dt) else to_proto_timestamp(dt)
+
+
 def to_proto_asset(zp_asset):
     asset_type = type(zp_asset)
     kwargs = {
@@ -79,23 +83,23 @@ def to_proto_asset(zp_asset):
         'sid': zp_asset.sid,
         'symbol': zp_asset.symbol,
         'asset_name': zp_asset.asset_name,
-        'start_date': to_proto_timestamp(zp_asset.start_date),
-        'end_date': to_proto_timestamp(zp_asset.end_date),
-        'first_traded': to_proto_timestamp(zp_asset.start_date),
-        'auto_close_date': to_proto_timestamp(zp_asset.auto_close_date),
         'exchange': zp_asset.exchange,
         'exchange_full': zp_asset.exchange_full,
         'country_code': zp_asset.country_code,
         'tick_size': zp_asset.tick_size,
         'multiplier': zp_asset.price_multiplier
     }
+    for field in ('start_date', 'end_date', 'first_traded', 'auto_close_date'):
+        ts = _opt_proto_timestamp(getattr(zp_asset, field))
+        if ts is not None:
+            kwargs[field] = ts
 
     if asset_type == Future:
-        kwargs.update({
-            'root_symbol': zp_asset.root_symbol,
-            'expiration_date': to_proto_timestamp(zp_asset.expiration_date),
-            'notice_date': to_proto_timestamp(zp_asset.notice_date)
-        })
+        kwargs['root_symbol'] = zp_asset.root_symbol
+        for field in ('expiration_date', 'notice_date'):
+            ts = _opt_proto_timestamp(getattr(zp_asset, field))
+            if ts is not None:
+                kwargs[field] = ts
 
     return pr_asset.Asset(**kwargs)
 
@@ -103,6 +107,10 @@ def to_proto_asset(zp_asset):
 def _to_asset_date(proto_ts):
     # zipline-reloaded keeps the dates of assets time-zone naive
     return to_datetime(proto_ts).tz_localize(None)
+
+
+def _opt_asset_date(pr_asset, field):
+    return _to_asset_date(getattr(pr_asset, field)) if pr_asset.HasField(field) else None
 
 
 def to_zp_asset(pr_asset):
@@ -115,10 +123,10 @@ def to_zp_asset(pr_asset):
         ),
         'symbol': pr_asset.symbol,
         'asset_name': pr_asset.asset_name,
-        'start_date': _to_asset_date(pr_asset.start_date),
-        'end_date': _to_asset_date(pr_asset.end_date),
-        'first_traded': _to_asset_date(pr_asset.first_traded),
-        'auto_close_date': _to_asset_date(pr_asset.auto_close_date),
+        'start_date': _opt_asset_date(pr_asset, 'start_date'),
+        'end_date': _opt_asset_date(pr_asset, 'end_date'),
+        'first_traded': _opt_asset_date(pr_asset, 'first_traded'),
+        'auto_close_date': _opt_asset_date(pr_asset, 'auto_close_date'),
         'tick_size': pr_asset.tick_size,
         'multiplier': pr_asset.multiplier
     }
@@ -128,8 +136,8 @@ def to_zp_asset(pr_asset):
         kwargs.update(
             {
                 'root_symbol': pr_asset.root_symbol,
-                'expiration_date': pr_asset.expiration_date,
-                'notice_date': pr_asset.notice_date
+                'expiration_date': _opt_asset_date(pr_asset, 'expiration_date'),
+                'notice_date': _opt_asset_date(pr_asset, 'notice_date')
             }
         )
 

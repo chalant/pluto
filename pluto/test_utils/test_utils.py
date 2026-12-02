@@ -1,3 +1,5 @@
+import time
+
 import pandas as pd
 
 from numpy import testing
@@ -8,6 +10,7 @@ import empyrical as ep
 from pluto.setup import directory_setup
 
 from pluto.control.loop import simulation_loop
+from pluto.control import phases
 from pluto.control.processes import processes
 from pluto.control.controller import controller
 from pluto.control.controller import behavior as bv
@@ -270,6 +273,52 @@ def frame_errors(desired, actual, rtol=0.0, atol=0.0, columns=None):
                         for col in columns) if e]
 
 
+def _book_dead_letters(bus):
+    return [letter for letter in bus.dead_letters() if letter.envelope.topic == phases.BOOK_STREAM_TOPIC]
+
+
+def _drain_metrics(bus, metrics, target_sequence, timeout):
+    """Polls ``bus`` until ``metrics`` has folded up to ``target_sequence`` (or failed), bounded by ``timeout``."""
+    deadline = None if timeout is None else time.monotonic() + timeout
+    looked = False
+    timed_out = False
+    dead = []
+
+    while metrics.error is None and metrics.replica.sequence < target_sequence:
+        bus.run_until_idle()
+        dead = _book_dead_letters(bus)
+        if metrics.error is not None or metrics.replica.sequence >= target_sequence or dead:
+            break
+        if not bus.networked:
+            break
+        wait = phases.POLL_SLICE if deadline is None else min(phases.POLL_SLICE, deadline - time.monotonic())
+        if wait <= 0 and not looked:
+            looked = True
+            bus.poll(0)
+            continue
+        if wait <= 0:
+            timed_out = True
+            break
+        bus.poll(wait)
+
+    metrics.raise_if_failed()
+    if metrics.replica.sequence < target_sequence:
+        if dead:
+            reasons = '; '.join(
+                'dead-lettered on {} after {} attempts: {}: {}'.format(
+                    letter.envelope.topic, letter.attempts, letter.error_type, letter.error_message)
+                for letter in dead)
+            detail = ' ({})'.format(reasons)
+        elif timed_out:
+            detail = ' (timed out within {:g} s)'.format(timeout)
+        elif not bus.networked:
+            detail = ' (bus is not networked; no further deliveries can arrive)'
+        else:
+            detail = ''
+        raise consumer.MetricsError(
+            'the metrics consumer stopped at event {} of the stream of the book (expected {}){}'.format(
+                metrics.replica.sequence, target_sequence, detail))
+
 class StrategyTester(object):
     def __init__(self, process, universe, name, process_manager):
         self._process = process
@@ -293,22 +342,25 @@ class StrategyTester(object):
             capital_base,
             trading_calendar)
 
-        # the metrics are computed from the stream of the book: the consumer folds it into its own copy of the book
+        # the harness is the composition root: it hands each component what it is built from. The market is the broker
+        # side's; the metrics consumer and the controller get the bus of the run and nothing else of the other components.
+        # The metrics are computed from the stream of the book: the consumer folds it into its own copy of the book
         # and calls the tracker at the observation points
-        broker = self._process_manager.broker
-        metrics = consumer.StreamMetrics(broker.start_dt, broker.capital, tracker)
-        broker.subscribe(metrics)
+        manager = self._process_manager
+        manager.attach_market(market)
 
-        for _ in loop.start(controller.Controller(
-                self._process_manager,
-                market,
-                controller_behavior,
-                metrics)):
+        metrics = consumer.StreamMetrics(loop.start_dt, capital_base, tracker)
+        metrics.subscribe(manager.bus)
+
+        ctl = controller.Controller(manager.bus, controller_behavior)
+        for _ in loop.start(ctl):
             pass
 
-        # the controller checks it after the book phase of each tick: an error of the last tick's submit phase is not
-        # raised there
-        metrics.raise_if_failed()
+        # wait for the metrics consumer to fold the book's final event (or fail) before returning the tracker:
+        # trailing stream writes from the last tick's book/submit phases may still be in flight on a delayed or
+        # networked bus, and an error of the last tick's submit phase is not checked by the controller
+        drain_timeout = phases.DEFAULT_TIMEOUT if ctl is None else ctl.phase_timeout
+        _drain_metrics(manager.bus, metrics, manager.broker.sequence, drain_timeout)
 
         return tracker
 

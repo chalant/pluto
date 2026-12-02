@@ -1,7 +1,7 @@
 """Whole runs with a retention window on the bus of the run: the result is the unlimited run's, exact, and the logs stay small.
 
 A run never replays: the controller and the participants only need what is in flight, so a window larger than one tick's messages
-changes nothing but the memory held. The window here is far smaller than a run (a `buy_and_hold` run publishes about 76,000
+changes nothing but the memory held. The window here is far smaller than a run (a `buy_and_hold` run publishes about 87,000
 messages), so the logs are trimmed thousands of times during it.
 """
 import unittest
