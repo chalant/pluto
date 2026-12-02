@@ -17,8 +17,8 @@ message BookOrder {
     google.protobuf.Timestamp created = 4;
     optional string reason = 5;
     Asset asset = 6;
-    double amount = 7;
-    double filled = 8;
+    Number amount = 7;
+    Number filled = 8;
     double commission = 9;
     int32 status = 10;                   // the order's own status (ORDER_STATUS), not the derived one
     optional double stop = 11;

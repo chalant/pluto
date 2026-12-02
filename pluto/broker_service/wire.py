@@ -40,7 +40,13 @@ def _number(value) -> book_pb2.Number:
 
 
 def _from_number(number: book_pb2.Number):
-    return number.whole if number.WhichOneof('value') == 'whole' else number.real
+    match number.WhichOneof('value'):
+        case 'whole':
+            return number.whole
+        case 'real':
+            return number.real
+        case other:
+            raise TypeError('a number without a value: {!r}'.format(other))
 
 
 def order_to_message(order: Order) -> book_pb2.BookOrder:
@@ -50,8 +56,8 @@ def order_to_message(order: Order) -> book_pb2.BookOrder:
         dt=_stamp(order.dt),
         created=_stamp(order.created),
         asset=conversions.to_proto_asset(order.asset),
-        amount=order.amount,
-        filled=order.filled,
+        amount=_number(order.amount),
+        filled=_number(order.filled),
         commission=order.commission,
         status=int(order._status),
         stop_reached=order.stop_reached,
@@ -71,10 +77,10 @@ def order_from_message(message: book_pb2.BookOrder) -> Order:
         session_id=message.session_id,
         dt=_time(message.dt),
         asset=conversions.to_zp_asset(message.asset),
-        amount=message.amount,
+        amount=_from_number(message.amount),
         stop=message.stop if message.HasField('stop') else None,
         limit=message.limit if message.HasField('limit') else None,
-        filled=message.filled,
+        filled=_from_number(message.filled),
         commission=message.commission,
         id_=message.id)
 

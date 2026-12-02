@@ -68,24 +68,42 @@ def _equity(sid=1, symbol='AAA'):
         asset_name=symbol + ' Corp',
         start_date=pd.Timestamp('2010-01-04'),
         end_date=pd.Timestamp('2025-12-31'),
-        first_traded=pd.Timestamp('2010-01-04'),
+        first_traded=pd.Timestamp('2010-01-05'),
         auto_close_date=pd.Timestamp('2026-01-01'),
     )
 
 
-def _order(asset, *, with_optionals=False):
+def _future(sid=3, symbol='ESZ20'):
+    return Future(
+        sid,
+        ExchangeInfo('XCME', 'XCME', 'US'),
+        symbol=symbol,
+        root_symbol='ES',
+        asset_name='E-Mini S&P 500',
+        start_date=pd.Timestamp('2020-01-02'),
+        end_date=pd.Timestamp('2020-12-18'),
+        first_traded=pd.Timestamp('2020-01-03'),
+        auto_close_date=pd.Timestamp('2020-12-17'),
+        notice_date=pd.Timestamp('2020-12-15'),
+        expiration_date=pd.Timestamp('2020-12-18'),
+        tick_size=0.25,
+        multiplier=50.0,
+    )
+
+
+def _order(asset, *, with_optionals=False, amount=None, filled=None, id_suffix=None):
     order = Order(
         session_id='sess-1',
         dt=TS,
         asset=asset,
-        amount=-100 if with_optionals else 50,
+        amount=(-100 if with_optionals else 50) if amount is None else amount,
         stop=98.5 if with_optionals else None,
         limit=101.25 if with_optionals else None,
-        filled=25 if with_optionals else 0,
+        filled=(25 if with_optionals else 0) if filled is None else filled,
         commission=1.25 if with_optionals else 0.0,
-        id_='ord-{}'.format('opt' if with_optionals else 'plain'),
+        id_='ord-{}'.format(id_suffix or ('opt' if with_optionals else 'plain')),
     )
-    order.created = TS - pd.Timedelta(minutes=5)
+    order.created = pd.Timestamp('2020-01-02 14:26:00.123456789', tz='UTC')
     if with_optionals:
         order.reason = 'rejected by test'
         order._status = ORDER_STATUS.REJECTED
@@ -93,7 +111,6 @@ def _order(asset, *, with_optionals=False):
         order.limit_reached = True
         order.broker_order_id = 42
     return order
-
 
 class _ComponentBus(Bus):
     """Per-component facade over a ``Bus`` exposing only the public ``Bus`` interface.
@@ -263,6 +280,25 @@ def _setup_run_inputs(dir_, alias, environ_, modules, name):
 class BookStreamWireTests(unittest.TestCase):
     """Every ``events.StreamEvent`` variant survives protobuf + ``SerializingBus`` round-trips losslessly."""
 
+    def _assert_asset_equal(self, actual, expected):
+        self.assertIs(type(actual), type(expected))
+        self.assertEqual(actual.sid, expected.sid)
+        self.assertEqual(actual.symbol, expected.symbol)
+        self.assertEqual(actual.asset_name, expected.asset_name)
+        self.assertEqual(actual.start_date, expected.start_date)
+        self.assertEqual(actual.end_date, expected.end_date)
+        self.assertEqual(actual.first_traded, expected.first_traded)
+        self.assertEqual(actual.auto_close_date, expected.auto_close_date)
+        self.assertEqual(actual.exchange, expected.exchange)
+        self.assertEqual(actual.exchange_full, expected.exchange_full)
+        self.assertEqual(actual.country_code, expected.country_code)
+        self.assertEqual(actual.tick_size, expected.tick_size)
+        self.assertEqual(actual.price_multiplier, expected.price_multiplier)
+        if isinstance(expected, Future):
+            self.assertEqual(actual.root_symbol, expected.root_symbol)
+            self.assertEqual(actual.expiration_date, expected.expiration_date)
+            self.assertEqual(actual.notice_date, expected.notice_date)
+
     def _assert_order_equal(self, actual: Order, expected: Order):
         self.assertEqual(actual.id, expected.id)
         self.assertEqual(actual.session_id, expected.session_id)
@@ -271,9 +307,11 @@ class BookStreamWireTests(unittest.TestCase):
         self.assertEqual(actual.created, expected.created)
         self.assertEqual(actual.created.value, expected.created.value)
         self.assertEqual(actual.reason, expected.reason)
-        self.assertEqual(actual.asset, expected.asset)
+        self._assert_asset_equal(actual.asset, expected.asset)
         self.assertEqual(actual.amount, expected.amount)
+        self.assertIs(type(actual.amount), int if isinstance(expected.amount, (int, np.integer)) else float)
         self.assertEqual(actual.filled, expected.filled)
+        self.assertIs(type(actual.filled), int if isinstance(expected.filled, (int, np.integer)) else float)
         self.assertEqual(actual.commission, expected.commission)
         self.assertEqual(actual._status, expected._status)
         self.assertEqual(actual.stop, expected.stop)
@@ -284,7 +322,7 @@ class BookStreamWireTests(unittest.TestCase):
         self.assertEqual(actual.broker_order_id, expected.broker_order_id)
 
     def _assert_transaction_equal(self, actual: Transaction, expected: Transaction):
-        self.assertEqual(actual.asset, expected.asset)
+        self._assert_asset_equal(actual.asset, expected.asset)
         self.assertEqual(actual.amount, expected.amount)
         self.assertIs(type(actual.amount), int if isinstance(expected.amount, (int, np.integer)) else float)
         self.assertEqual(actual.dt, expected.dt)
@@ -295,15 +333,18 @@ class BookStreamWireTests(unittest.TestCase):
     def test_every_stream_event_variant_round_trips_through_serialising_bus(self):
         a1 = _equity(1, 'AAA')
         a2 = _equity(2, 'BBB')
+        fut = _future(3, 'ESZ20')
         plain_order = _order(a1, with_optionals=False)
         opt_order = _order(a2, with_optionals=True)
+        frac_order = _order(a1, amount=12.5, filled=3.25, id_suffix='frac')
+        fut_order = _order(fut, amount=2, filled=0, id_suffix='fut')
 
         samples = [
             events.StreamEvent('strat-1', 1, 'XNYS', events.OrderAccepted(plain_order)),
             events.StreamEvent('strat-1', 2, 'XNYS', events.OrderCancelled(opt_order)),
-            events.StreamEvent('strat-1', 3, 'XNYS', events.OrderExpired(plain_order)),
+            events.StreamEvent('strat-1', 3, 'XNYS', events.OrderExpired(frac_order)),
             events.StreamEvent('strat-1', 4, 'XNYS', events.OrderRejected(opt_order, 'duplicate order id')),
-            events.StreamEvent('strat-1', 5, 'XNYS', events.OrderTriggered(opt_order)),
+            events.StreamEvent('strat-1', 5, 'XNYS', events.OrderTriggered(fut_order)),
             events.StreamEvent(
                 'strat-1', 6, 'XNYS',
                 events.Fill(plain_order, Transaction(a1, 50, TS, 123.45, plain_order.id), 0.75)),
@@ -312,24 +353,26 @@ class BookStreamWireTests(unittest.TestCase):
                 events.Fill(opt_order, Transaction(a2, np.int64(-25), TS, 99.5, opt_order.id), 1.25)),
             events.StreamEvent(
                 'strat-1', 8, 'XNYS',
-                events.Fill(plain_order, Transaction(a1, 12.5, TS, 100.0, plain_order.id), 0.1)),
-            events.StreamEvent('strat-1', 9, 'XNYS', events.Commission(a1, 2.5)),
-            events.StreamEvent('strat-1', 10, 'XNYS', events.PricesMarked(TS, ((1, 123.45), (2, 99.5)))),
+                events.Fill(frac_order, Transaction(a1, 12.5, TS, 100.0, frac_order.id), 0.1)),
             events.StreamEvent(
-                'strat-1', 11, 'XNYS',
+                'strat-1', 9, 'XCME',
+                events.Fill(fut_order, Transaction(fut, 2, TS, 3250.25, fut_order.id), 4.5)),
+            events.StreamEvent('strat-1', 10, 'XNYS', events.Commission(a1, 2.5)),
+            events.StreamEvent('strat-1', 11, 'XNYS', events.PricesMarked(TS, ((1, 123.45), (2, 99.5)))),
+            events.StreamEvent(
+                'strat-1', 12, 'XNYS',
                 events.Dividends(
                     TS,
                     (Dividend(a1, 0.55, PAY_DATE),),
                     (StockDividend(a1, a2, 0.25, PAY_DATE),))),
-            events.StreamEvent('strat-1', 12, 'XNYS', events.SessionStarted(TS)),
-            events.StreamEvent('strat-1', 13, 'XNYS', events.Split(((a1, 0.5), (a2, 2.0)))),
+            events.StreamEvent('strat-1', 13, 'XNYS', events.SessionStarted(TS)),
+            events.StreamEvent('strat-1', 14, 'XNYS', events.Split(((a1, 0.5), (a2, 2.0)))),
             events.StreamEvent(
-                'strat-1', 14, 'XNYS',
-                events.Expiry(Transaction(a1, -50, TS, 120.0, None))),
-            events.StreamEvent(None, 15, 'XNYS', events.Revalued()),
-            events.StreamEvent('strat-1', 16, 'XNYS', events.Observed(clock_pb2.SESSION_END, TS)),
+                'strat-1', 15, 'XCME',
+                events.Expiry(Transaction(fut, -2, TS, 3300.0, None))),
+            events.StreamEvent(None, 16, 'XNYS', events.Revalued()),
+            events.StreamEvent('strat-1', 17, 'XNYS', events.Observed(clock_pb2.SESSION_END, TS)),
         ]
-
         inner = RecordingBus()
         bus = SerializingBus(inner, phases.codec())
         received = []
@@ -382,7 +425,12 @@ class BookStreamWireTests(unittest.TestCase):
             wire.to_message(events.StreamEvent('s', 1, 'XNYS', object()))
         with self.assertRaises(TypeError):
             wire.from_message(book_pb2.BookEvent(sequence=1, calendar_name='XNYS'))
-
+        with self.assertRaises(TypeError):
+            wire._from_number(book_pb2.Number())
+        bad_order = wire.order_to_message(_order(_equity()))
+        bad_order.ClearField('amount')
+        with self.assertRaises(TypeError):
+            wire.order_from_message(bad_order)
 
 class ComponentIsolationTests(ZiplinePlutoFixture):
     """Builds controller, broker side, strategy runtime and metrics consumer independently from their own inputs + bus."""
