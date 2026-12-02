@@ -1,3 +1,5 @@
+import time
+
 import pandas as pd
 
 from numpy import testing
@@ -8,6 +10,7 @@ import empyrical as ep
 from pluto.setup import directory_setup
 
 from pluto.control.loop import simulation_loop
+from pluto.control import phases
 from pluto.control.processes import processes
 from pluto.control.controller import controller
 from pluto.control.controller import behavior as bv
@@ -270,6 +273,33 @@ def frame_errors(desired, actual, rtol=0.0, atol=0.0, columns=None):
                         for col in columns) if e]
 
 
+def _drain_metrics(bus, metrics, target_sequence, timeout):
+    """Polls ``bus`` until ``metrics`` has folded up to ``target_sequence`` (or failed), bounded by ``timeout``."""
+    deadline = None if timeout is None else time.monotonic() + timeout
+    looked = False
+
+    while metrics.error is None and metrics.replica.sequence < target_sequence:
+        bus.run_until_idle()
+        if metrics.error is not None or metrics.replica.sequence >= target_sequence:
+            break
+        if not bus.networked:
+            break
+        wait = phases.POLL_SLICE if deadline is None else min(phases.POLL_SLICE, deadline - time.monotonic())
+        if wait <= 0 and not looked:
+            looked = True
+            bus.poll(0)
+            continue
+        if wait <= 0:
+            break
+        bus.poll(wait)
+
+    metrics.raise_if_failed()
+    if metrics.replica.sequence < target_sequence:
+        raise consumer.MetricsError(
+            'the metrics consumer stopped at event {} of the stream of the book (expected {})'.format(
+                metrics.replica.sequence, target_sequence))
+
+
 class StrategyTester(object):
     def __init__(self, process, universe, name, process_manager):
         self._process = process
@@ -306,9 +336,10 @@ class StrategyTester(object):
         for _ in loop.start(controller.Controller(manager.bus, controller_behavior)):
             pass
 
-        # the controller checks it after the book phase of each tick: an error of the last tick's submit phase is not
-        # raised there
-        metrics.raise_if_failed()
+        # wait for the metrics consumer to fold the book's final event (or fail) before returning the tracker:
+        # trailing stream writes from the last tick's book/submit phases may still be in flight on a delayed or
+        # networked bus, and an error of the last tick's submit phase is not checked by the controller
+        _drain_metrics(manager.bus, metrics, manager.broker.sequence, phases.DEFAULT_TIMEOUT)
 
         return tracker
 

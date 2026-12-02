@@ -114,8 +114,10 @@ class Controller(object):
             self._runtimes = tuple(driver.done_of(phases.BOOK, phases.BROKER_ID).runtimes)
 
         # the metrics consumer reads the stream of the book as it is written: if it failed, it said so on the bus, and
-        # its failure never interrupted a write of the book, which is complete here. A simulated run stops at this tick
-        # with the metrics error; the strategies do not run this tick.
+        # its failure never interrupted a write of the book, which is complete here. Contract: when the metrics
+        # consumer runs in the same process on an undelayed bus, a simulated run stops on the exact tick of the
+        # failure (the strategies do not run this tick); otherwise (delayed delivery or another process) it stops on
+        # the first tick after ``metrics.failed`` is read.
         self._raise_if_metrics_failed()
 
         # the runtimes of the strategies: a missing done of one aborts the run (on a networked bus after the deadline

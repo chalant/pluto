@@ -16,6 +16,7 @@ import types
 import unittest
 from unittest import mock
 
+import logbook
 import pandas as pd
 
 from pluto import examples
@@ -198,7 +199,8 @@ class StreamMetricsRunTests(ZiplinePlutoFixture):
         alias = 'market_orders_{}'.format(next(RUNS))
         _RecordingService.created.clear()
 
-        with mock.patch.object(service, 'BrokerService', _RecordingService), \
+        with logbook.TestHandler() as log_handler, \
+                mock.patch.object(service, 'BrokerService', _RecordingService), \
                 mock.patch.object(test_utils.TestMetricsTracker, 'end_of_session', end_of_session):
             with self.assertRaises(metrics_consumer.MetricsError) as raised:
                 _run(self._pluto_tempdir, alias, self._environ, modules={alias: ALL_MODULES['market_orders']})
@@ -207,8 +209,13 @@ class StreamMetricsRunTests(ZiplinePlutoFixture):
         message = str(raised.exception)
         self.assertIn('metrics consumer', message)
         self.assertIn('RuntimeError: the tracker broke', message)
-        # the failure crosses the bus as text (metrics.failed), so the error has no cause to chain
-
+        # the failure crosses the bus as text (metrics.failed), so the error has no cause to chain; the consumer logged
+        # the traceback locally
+        self.assertIsNone(raised.exception.__cause__)
+        logged = [
+            r for r in log_handler.records
+            if r.channel == 'StreamMetrics' and r.exc_info is not None and 'RuntimeError: the tracker broke' in r.formatted_exception]
+        self.assertEqual(len(logged), 1, [(r.channel, r.message, r.formatted_exception) for r in log_handler.records])
         # it stopped at the tick of the failing read: five sessions started, five ended, nothing was published after
         # the observation point of the failing tick (the strategies did not run it, nothing was submitted)
         [broker] = _RecordingService.created
@@ -375,8 +382,11 @@ class _FailedConsumer(metrics_consumer.StreamMetrics):
 
 
 class HarnessTests(unittest.TestCase):
-    def _run(self, consumer_class):
-        manager = types.SimpleNamespace(bus=InMemoryBus(), attach_market=lambda market: None)
+    def _run(self, consumer_class, *, broker_sequence=0):
+        manager = types.SimpleNamespace(
+            bus=InMemoryBus(),
+            broker=types.SimpleNamespace(sequence=broker_sequence),
+            attach_market=lambda market: None)
         # a loop without ticks: the controller is never driven, so nothing but the check after the loop can raise
         loop = types.SimpleNamespace(start=lambda process: iter(()), start_dt=START)
         benchmark_source = types.SimpleNamespace(daily_returns_series=pd.Series([0.0, 0.0]))
@@ -391,9 +401,14 @@ class HarnessTests(unittest.TestCase):
         with self.assertRaisesRegex(metrics_consumer.MetricsError, 'failed at event 9 .*ValueError: the fold failed'):
             self._run(_FailedConsumer)
 
+    def test_an_incomplete_metrics_stream_at_run_end_raises_metrics_error(self):
+        with self.assertRaisesRegex(
+                metrics_consumer.MetricsError,
+                r'stopped at event 0 of the stream of the book \(expected 5\)'):
+            self._run(metrics_consumer.StreamMetrics, broker_sequence=5)
+
     def test_a_run_without_error_returns_the_tracker(self):
         self.assertIsInstance(self._run(metrics_consumer.StreamMetrics), test_utils.TestMetricsTracker)
-
 
 if __name__ == '__main__':
     unittest.main()

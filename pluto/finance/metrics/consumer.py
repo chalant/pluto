@@ -35,8 +35,11 @@ log = logbook.Logger('StreamMetrics')
 
 
 class MetricsError(RuntimeError):
-    """The metrics consumer of a book failed (see ``StreamMetrics.error``)."""
+    """The metrics consumer of a book failed (see ``StreamMetrics.error``).
 
+    Raised directly by ``StreamMetrics.raise_if_failed`` with the original exception chained as ``__cause__``, or by
+    the controller from a ``metrics.failed`` message on the bus (no ``__cause__``; the consumer logs the traceback
+    locally)."""
 
 class Tracker(Protocol):
     """What the consumer needs of the tracker: it reads the ledger of a calendar at three clock events."""
@@ -92,6 +95,7 @@ class StreamMetrics(object):
     def _fail(self, error: Exception, sequence: int) -> None:
         self.error = error
         self.error_sequence = sequence
+        log.exception('the metrics consumer failed at event {} of the stream of the book', sequence)
 
         envelope = self._handling
 
