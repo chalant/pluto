@@ -48,8 +48,13 @@ class Controller(object):
         # the failure of the metrics consumer, if it said so
         self._metrics_failure = None
 
-        bus.subscribe(phases.METRICS_FAILED_TOPIC, self._on_metrics_failed)
+        self._metrics_subscription = bus.subscribe(phases.METRICS_FAILED_TOPIC, self._on_metrics_failed)
         self._driver = phases.PhaseDriver(bus, timeout=phase_timeout)
+
+    def close(self) -> None:
+        """Cancel this controller's bus subscriptions (idempotent)."""
+        self._metrics_subscription.cancel()
+        self._driver.close()
 
     @property
     def phase_timeout(self) -> float | None:

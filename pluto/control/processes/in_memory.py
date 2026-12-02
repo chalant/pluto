@@ -133,6 +133,13 @@ class InMemoryControllableStub(stub.ControllableStub):
 
         return found
 
+    def close(self) -> None:
+        """Cancel this runtime's bus subscriptions and release its worker pool (idempotent)."""
+        for ep in self._endpoints.values():
+            ep.close()
+        self._endpoints.clear()
+        self._servicer._thread_pool.shutdown(wait=False)
+
     def _run_clock_event(self, event):
         self.ClockUpdate(event, ())
 

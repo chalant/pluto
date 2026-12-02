@@ -109,7 +109,7 @@ import enum
 import random
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from heapq import heappop, heappush
 from typing import Any, NamedTuple
@@ -120,7 +120,9 @@ from pluto.bus.api import (
     BusError,
     DeadLetter,
     Delivery,
+    Envelope,
     Handler,
+    LogEntry,
     Position,
     PositionTooOld,
     QueueFull,
@@ -663,6 +665,16 @@ class SeededFaultBus:
         handler. The run stops; a consumer's window must exceed the messages between its checkpoint and its crash."""
         self._check_open()
         return self._inner.trim(position)
+
+    def read_log(
+        self,
+        patterns: Iterable[str] | None = None,
+        *,
+        producer_ids: Iterable[str] | None = None,
+    ) -> tuple[LogEntry, ...]:
+        self._check_open()
+        self._flush()
+        return self._inner.read_log(patterns, producer_ids=producer_ids)
 
     # dispatch
 

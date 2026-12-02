@@ -68,14 +68,22 @@ class StreamMetrics(object):
 
         self._bus = None
         self._handling = None  # the envelope being handled: the failure is published with its time and step
+        self._subscription = None
 
         self.error = None
         self.error_sequence = None
 
     def subscribe(self, bus: Bus) -> None:
         """Reads the stream of the book on ``bus`` (from now on) and says on it if the consumer fails."""
+        self.close()
         self._bus = bus
-        bus.subscribe(phases.BOOK_STREAM_TOPIC, self._on_message)
+        self._subscription = bus.subscribe(phases.BOOK_STREAM_TOPIC, self._on_message)
+
+    def close(self) -> None:
+        """Cancel this consumer's bus subscription (idempotent)."""
+        if self._subscription is not None:
+            self._subscription.cancel()
+            self._subscription = None
 
     def _on_message(self, delivery: Delivery) -> None:
         envelope = delivery.envelope

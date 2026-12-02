@@ -5,7 +5,7 @@ Every implementation (in-memory, serialising wrapper, log-backed networked bus) 
 """
 
 import enum
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any, NamedTuple, Protocol, runtime_checkable
 
@@ -136,6 +136,16 @@ class Delivery(NamedTuple):
     offset: int  # of the message in its topic's log; use `Bus.position_of`, do not interpret
 
 
+class LogEntry(NamedTuple):
+    """One entry returned by `Bus.read_log`: topic, local offset (matching `Delivery.offset`), bus-issued `Position`,
+    and `Envelope`."""
+
+    topic: str
+    offset: int
+    position: Position
+    envelope: Envelope
+
+
 @dataclass(frozen=True, slots=True)
 class DeadLetter:
     """A message given up on after `attempts` failed deliveries to subscription `subscription`.
@@ -180,6 +190,14 @@ def exact_topic(topic: str) -> str:
     if not is_exact(topic_tokens(topic)):
         raise ValueError(f"{topic!r} is a pattern, not a topic")
     return topic
+
+
+def topic_matches(pattern: tuple[str, ...], topic: tuple[str, ...]) -> bool:
+    """Whether a tokenised pattern (`topic_tokens`) matches a tokenised exact topic."""
+    if pattern[-1] == ">":
+        head = pattern[:-1]
+        return len(topic) > len(head) and all(p in ("*", t) for p, t in zip(head, topic))
+    return len(pattern) == len(topic) and all(p in ("*", t) for p, t in zip(pattern, topic))
 
 
 class Subscription(Protocol):
@@ -273,6 +291,17 @@ class Bus(Protocol):
         when nothing held it back; a position at or below `oldest(topic)` trims nothing. `ValueError` for a position the
         bus could not have issued: beyond the end of the topic's log, and, for a topic that has no log, anything but its
         `oldest(topic)`."""
+
+    def read_log(
+        self,
+        patterns: Iterable[str] | None = None,
+        *,
+        producer_ids: Iterable[str] | None = None,
+    ) -> tuple[LogEntry, ...]:
+        """All logged entries since the start of the run, raising `PositionTooOld` if any topic in the log was trimmed
+        or dropped by stream limits. When `patterns` and/or `producer_ids` are given, returns entries whose topic matches
+        any pattern in `patterns` or whose `producer_id` is in `producer_ids` (still checking the whole log for
+        `PositionTooOld`)."""
 
     def dead_letters(self) -> tuple[DeadLetter, ...]:
         """The dead-letter records so far, oldest first."""

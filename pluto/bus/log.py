@@ -40,9 +40,10 @@ import json
 import struct
 from bisect import bisect_left
 from collections import deque
+from collections.abc import Iterable
 from typing import Any, Protocol
 
-from pluto.bus.api import BusError, Envelope, Position, PositionTooOld, Receipt, Retention, Start, exact_topic
+from pluto.bus.api import BusError, Envelope, LogEntry, Position, PositionTooOld, Receipt, Retention, Start, exact_topic
 from pluto.bus.memory import InMemoryBus, _check_fields, _is_int
 
 
@@ -200,15 +201,6 @@ class LogBus(InMemoryBus):
         self._read()  # everything in the log now is "before" this subscription
         return super().subscribe(topic_or_pattern, handler, group=group, start=start, rank=rank)
 
-    def _replay_sources(self, pattern, tokens, start):
-        if isinstance(start, Position):
-            if start.topic != pattern or "*" in tokens or ">" in tokens:
-                raise ValueError(f"{start} needs a subscription to exactly that topic, not {pattern!r}")
-            if not _is_int(start.token) or not 0 <= start.token <= self._frontier:
-                raise ValueError(f"{start} is not a position of this log (end {self._frontier})")
-            start = Position(start.topic, bisect_left(self._tokens.get(start.topic, ()), start.token))
-        return super()._replay_sources(pattern, tokens, start)
-
     def position_of(self, delivery) -> Position:
         local = super().position_of(delivery)
         topic = local.topic
@@ -255,6 +247,26 @@ class LogBus(InMemoryBus):
         tokens = self._tokens.get(position.topic, ())
         super().trim(Position(position.topic, self._base.get(position.topic, 0) + bisect_left(tokens, position.token)))
         return self.oldest(position.topic)
+
+    def _log_position(self, topic: str, offset: int) -> Position:
+        return Position(topic, self._tokens[topic][offset])
+
+    def read_log(
+        self,
+        patterns: Iterable[str] | None = None,
+        *,
+        producer_ids: Iterable[str] | None = None,
+    ) -> tuple[LogEntry, ...]:
+        self._check_open()
+        self._read(complete=True)
+        if self._history_floor > 0:
+            raise PositionTooOld(
+                "the log's own limits dropped its first messages before this bus read it: replay from the start of "
+                "the run is not possible",
+                None,
+                None,
+            )
+        return super().read_log(patterns, producer_ids=producer_ids)
 
     def _replay_sources(self, pattern, tokens, start):
         if start is Start.EARLIEST and self._history_floor > 0:

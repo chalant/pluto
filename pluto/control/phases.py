@@ -394,8 +394,15 @@ class PhaseDriver(object):
         self._batches = {}  # (logical_ts, process id) -> [orders, batches] of the batches of orders seen in the log
         self._batch_ids = set()  # msg_ids of the batches of orders counted and not yet announced
 
-        bus.subscribe(DONES, self._on_done)
-        bus.subscribe(ORDERS_TOPIC, self._on_orders, rank=1)
+        self._subscriptions = (
+            bus.subscribe(DONES, self._on_done),
+            bus.subscribe(ORDERS_TOPIC, self._on_orders, rank=1),
+        )
+
+    def close(self) -> None:
+        """Cancel this driver's bus subscriptions (idempotent)."""
+        for subscription in self._subscriptions:
+            subscription.cancel()
 
     @property
     def timeout(self) -> float | None:
