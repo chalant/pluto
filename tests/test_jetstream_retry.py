@@ -91,6 +91,8 @@ class _DroppingTcpProxy:
                 self._server.close()
             except OSError:
                 pass
+        if self._thread.is_alive():
+            self._thread.join(5)
         with self._lock:
             for sock in self._active_sockets:
                 try:
@@ -100,7 +102,6 @@ class _DroppingTcpProxy:
             self._active_sockets.clear()
             handlers = list(self._handler_threads)
             self._handler_threads.clear()
-        self._thread.join(5)
         for handler in handlers:
             handler.join(5)
 
@@ -773,6 +774,56 @@ class JetStreamOrderAndDisconnectUnitTests(unittest.TestCase):
         self.assertIn("stored after messages that were appended after it", str(ctx.exception))
         self.assertNotIn("stream's limits", str(ctx.exception))
 
+    def test_misplaced_uses_sequence_gap_and_resent_to_distinguish_limits_from_order(self):
+        """N4: sequence gap with stored=None -> _LIMITS_MESSAGE; no gap -> _ORDER_MESSAGE; _resent -> _ORDER_MESSAGE."""
+        # Case 1: stream limits dropped msg 1..15 before fetch, and fetch beat PubAck (stored is None, gap 16 > 0+1).
+        broker = _StubBroker()
+        log = _make_stub_log(broker, mock.AsyncMock())
+        log._appended = 16
+        msg16 = SimpleNamespace(
+            subject="stubns.b",
+            data=b"16",
+            headers={"Pluto-Log": log._id, "Pluto-N": "16"},
+            metadata=SimpleNamespace(sequence=SimpleNamespace(stream=16)),
+        )
+        with self.assertRaises(BusError) as ctx1:
+            log._take([msg16], [])
+        self.assertIn("stream's limits", str(ctx1.exception))
+        self.assertNotIn("stored after messages", str(ctx1.exception))
+
+        # Case 2: expected is in _resent -> _ORDER_MESSAGE even if an earlier retention gap preceded sequence.
+        broker2 = _StubBroker()
+        log2 = _make_stub_log(broker2, mock.AsyncMock())
+        log2._appended = 2
+        log2._resent.add(1)
+        msg2_gap = SimpleNamespace(
+            subject="stubns.b",
+            data=b"2",
+            headers={"Pluto-Log": log2._id, "Pluto-N": "2"},
+            metadata=SimpleNamespace(sequence=SimpleNamespace(stream=5)),
+        )
+        with self.assertRaises(BusError) as ctx2:
+            log2._take([msg2_gap], [])
+        self.assertIn("message 1", str(ctx2.exception))
+        self.assertIn("stored after messages that were appended after it", str(ctx2.exception))
+        self.assertNotIn("stream's limits", str(ctx2.exception))
+
+        # Case 3: expected was in _resent AND stored earlier (stored < sequence) -> _LIMITS_MESSAGE.
+        broker3 = _StubBroker()
+        log3 = _make_stub_log(broker3, mock.AsyncMock())
+        log3._appended = 2
+        log3._resent.add(1)
+        log3._ack_seq[1] = 2
+        msg2_after = SimpleNamespace(
+            subject="stubns.b",
+            data=b"2",
+            headers={"Pluto-Log": log3._id, "Pluto-N": "2"},
+            metadata=SimpleNamespace(sequence=SimpleNamespace(stream=5)),
+        )
+        with self.assertRaises(BusError) as ctx3:
+            log3._take([msg2_after], [])
+        self.assertIn("stream's limits", str(ctx3.exception))
+
     def test_take_retires_own_message_from_inflight_and_late_ack_does_not_leak_ack_seq(self):
         """M3: _take cancels pending ack and clears _inflight; late _acknowledged does not populate _ack_seq."""
         async def run():
@@ -819,6 +870,65 @@ class JetStreamOrderAndDisconnectUnitTests(unittest.TestCase):
             failure = await log._shutdown()
             self.assertIsNone(failure)
             self.assertLess(loop.time() - started, 0.5)
+
+        asyncio.run(run())
+
+    def test_take_retiring_ack_resets_failure_state_and_retrieves_done_exception(self):
+        """N3: _take resets _failures/_unavailable_since and retrieves any already-set exception on retired ack."""
+        async def run():
+            loop = asyncio.get_running_loop()
+            unretrieved: list[dict] = []
+            orig_handler = loop.get_exception_handler()
+            loop.set_exception_handler(lambda _loop, context: unretrieved.append(context))
+            try:
+                broker = _StubBroker()
+                log = _make_stub_log(broker, mock.AsyncMock(), timeout=1.0)
+                log._failures = 4
+                log._unavailable_since = loop.time() - 100.0
+                item1 = _Outgoing(log._prefix + "a", b"1", 1)
+                ack1 = loop.create_future()
+                ack1.set_exception(nats.js.errors.NoStreamResponseError())
+                log._appended = 1
+                log._inflight[ack1] = item1
+                log._inflight_by_num[1] = ack1
+                broker.store(
+                    item1.subject,
+                    item1.data,
+                    {"Pluto-Log": log._id, "Pluto-N": "1", "Nats-Msg-Id": f"{log._id}:1"},
+                )
+
+                entries = await log._fetch(0.0, False)
+                self.assertEqual(entries, [(1, "a", b"1", 1)])
+                self.assertEqual(log._failures, 0)
+                self.assertIsNone(log._unavailable_since)
+                self.assertEqual(log._inflight, {})
+                self.assertEqual(log._inflight_by_num, {})
+
+                del ack1
+                import gc
+                gc.collect()
+                await asyncio.sleep(0)
+                self.assertEqual(unretrieved, [])
+            finally:
+                loop.set_exception_handler(orig_handler)
+
+        asyncio.run(run())
+
+    def test_poll_wait_exhausted_503_raises_bus_error_not_empty(self):
+        """N2: exhausted 503/500 in poll(wait>0) raises BusError preserving cause instead of returning []."""
+        async def run():
+            broker = _StubBroker()
+            log = _make_stub_log(broker, mock.AsyncMock(), timeout=0.15)
+
+            async def always_503(batch, timeout=1.0):
+                raise nats.js.errors.ServiceUnavailableError(code=503, description="unavailable")
+
+            log._sub.fetch = always_503
+
+            with self.assertRaises(BusError) as ctx:
+                await log._fetch(0.05, True)
+            self.assertIsInstance(ctx.exception.__cause__, nats.js.errors.ServiceUnavailableError)
+            self.assertIn("ServiceUnavailableError", str(ctx.exception))
 
         asyncio.run(run())
 
@@ -1125,6 +1235,31 @@ class JetStreamTransientRetryTests(ZiplinePlutoFixture):
         self.addCleanup(attached.close)
         self.assertEqual(attached._window, 10.0)
         self.assertEqual(attached._span, 5.0)
+
+    def test_read_new_wait_longer_than_slice_returns_message_published_later(self):
+        """N1: read_new(wait=2.5) on an idle real stream keeps waiting past _SLICE (1.0 s) and returns a message at 1.5 s."""
+        reader = JetStreamLog(drop_on_close=True)
+        self.addCleanup(reader.close)
+        writer = JetStreamLog(reader.namespace, create=False)
+        self.addCleanup(writer.close)
+
+        def publish_later():
+            time.sleep(1.5)
+            writer.append("t", b"after-slice")
+            writer.read_new()
+
+        publisher = threading.Thread(target=publish_later, daemon=True)
+        publisher.start()
+        try:
+            started = time.monotonic()
+            entries = reader.read_new(wait=2.5, complete=True)
+            elapsed = time.monotonic() - started
+        finally:
+            publisher.join(10)
+
+        self.assertEqual([(topic, data) for _, topic, data, _ in entries], [("t", b"after-slice")])
+        self.assertGreaterEqual(elapsed, 1.3)
+        self.assertLess(elapsed, 4.0)
 
     def test_proxy_drop_mid_run_produces_identical_frame(self):
         # Baseline in-memory run
