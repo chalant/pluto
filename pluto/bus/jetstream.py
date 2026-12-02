@@ -720,20 +720,28 @@ class JetStreamLog:
           which already aborts on disconnect and returns any messages already pulled)."""
         loop = asyncio.get_running_loop()
         delay = _RETRY_DELAY
+        last_error: Exception | None = None
         while True:
             if self._failure is not None:
                 raise self._failure
             remaining = deadline - loop.time()
             if remaining <= 0:
-                if not self._connected.is_set() or self._nc.is_reconnecting:
+                if (
+                    isinstance(last_error, FetchDisconnectedError)
+                    or not self._connected.is_set()
+                    or self._nc.is_reconnecting
+                ):
                     raise BusError(
                         f"the connection to NATS was lost and not restored within {self._timeout:g} s"
-                    )
+                    ) from last_error
+                if last_error is not None:
+                    detail = f"{last_error.__class__.__name__}: {last_error}" if str(last_error) else last_error.__class__.__name__
+                    raise BusError(f"NATS did not answer in time: {detail}") from last_error
                 if retry_timeout:
                     raise BusError("NATS did not answer in time: TimeoutError")
                 raise TimeoutError()
             if not self._connected.is_set() or self._nc.is_reconnecting:
-                await self._wait_connected(remaining)
+                await self._wait_connected(remaining, last_error)
                 continue
             try:
                 if cancel_on_disconnect:
@@ -749,12 +757,14 @@ class JetStreamLog:
                 remaining = deadline - loop.time()
                 if not retry:
                     raise
+                last_error = error
                 if remaining <= 0:
                     if disconnected or not self._connected.is_set() or self._nc.is_reconnecting:
                         raise BusError(
                             f"the connection to NATS was lost and not restored within {self._timeout:g} s"
                         ) from error
-                    raise BusError(f"NATS did not answer in time: {error.__class__.__name__}") from error
+                    detail = f"{error.__class__.__name__}: {error}" if str(error) else error.__class__.__name__
+                    raise BusError(f"NATS did not answer in time: {detail}") from error
                 if disconnected or not self._connected.is_set() or self._nc.is_reconnecting:
                     await self._wait_connected(remaining, error)
                 else:
@@ -787,6 +797,12 @@ class JetStreamLog:
                     check_stream=True, deadline=own_deadline
                 ):
                     raise BusError(_LIMITS_MESSAGE) from None
+                continue
+            if not messages:
+                if loop.time() < own_deadline and await self._own_message_dropped(
+                    check_stream=True, deadline=own_deadline
+                ):
+                    raise BusError(_LIMITS_MESSAGE)
                 continue
             self._take(messages, entries)
             if self._own_read < self._appended and await self._own_message_dropped(
@@ -832,6 +848,8 @@ class JetStreamLog:
                         raise
                     except TimeoutError:
                         continue
+                    if not messages:
+                        continue
                     self._take(messages, entries)
                     break
                 break
@@ -864,18 +882,26 @@ class JetStreamLog:
                 if own != self._own_read:
                     raise BusError(self._misplaced(self._own_read, sequence))
                 self._resent.discard(own)
+                self._failures = 0
+                self._unavailable_since = None
                 ack = self._inflight_by_num.pop(own, None)
                 if ack is not None:
                     self._inflight.pop(ack, None)
-                    ack.cancel()
+                    if not ack.done():
+                        ack.cancel()
+                    elif not ack.cancelled():
+                        ack.exception()  # mark retrieved so asyncio does not warn
             self._read_seq = sequence
             entries.append((sequence, message.subject[prefix_length:], message.data, own))
 
     def _misplaced(self, expected: int, sequence: int) -> str:
-        """Why message `expected` of this log is not the next own one: dropped by the stream's limits (it was acknowledged
-        as stored before `sequence`), or stored out of order / never acknowledged before a later own message."""
+        """Why message `expected` of this log is not the next own one: published again behind later ones, dropped by the
+        stream's limits (it was acknowledged as stored before `sequence`, or a stream sequence gap precedes `sequence`),
+        or never stored before a later own message."""
         stored = self._ack_seq.get(expected)
-        if stored is not None and stored < sequence:
+        if expected in self._resent and (stored is None or stored > sequence):
+            return _ORDER_MESSAGE.format(number=expected)
+        if (stored is not None and stored < sequence) or sequence > self._read_seq + 1:
             return _LIMITS_MESSAGE
         return _ORDER_MESSAGE.format(number=expected)
 
