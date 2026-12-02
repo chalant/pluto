@@ -124,6 +124,19 @@ handler returned aborts the run. What stays local by design is the market data p
 memory is unlimited unless `Retention(max_messages=N)` bounds it (`STAGE2_RETENTION_PROGRESS.md`: 471 bytes per message and
 topic, the logs are the memory).
 
+Pieces for crash recovery (the design is in the vault's `Runtime Crash Recovery`: each component recovers from a snapshot
+and its own recorded stream, market data is never replayed; only these pieces are built):
+
+- `Bus.read_log(patterns=None, *, producer_ids=None)` returns the logged entries since the start of the run (topic, offset,
+  the bus's `Position`, envelope), filtered by topic patterns or producers, and raises `PositionTooOld` if a retention
+  window, `trim` or the NATS stream's limits dropped the start of any topic; the result is materialised at once.
+- Every component has an idempotent `close()` that cancels its subscriptions (`Controller`, `PhaseDriver`,
+  `StrategyManager`, `BrokerParticipant`, `InMemoryControllableStub`, `RuntimeEndpoint`, `StreamMetrics`), so a crashed
+  instance can be dropped.
+- The metrics consumer is a fold of `book.stream`: a consumer that lost its memory is rebuilt with a new tracker and
+  `StreamMetrics.subscribe(bus, start=Start.EARLIEST)`, which folds the stream from the start (copies dropped by
+  sequence) and gives the frame of a run without the crash (`tests/test_pluto_metrics_recovery.py`).
+
 ## Strategy scripts (interim convention)
 
 There is no strategy database. A run's strategy script is the file
@@ -233,6 +246,8 @@ $ENV/bin/python -m pytest -p no:randomly tests
 | `tests/test_pluto_phases_run.py` | whole runs driven by phases: `buy_and_hold`, `momentum_pipeline` and two scenarios give the same frames over `InMemoryBus` and `SerializingBus(InMemoryBus)`; the messages of a run and the order counts of its `done`s; a failing strategy aborts the run with a `PhaseError` |
 | `tests/test_pluto_phase_order.py` | whole runs and the fake-book tests with three runtimes on buses that deliver the messages of a phase in a random order (seeded) and in the order of publication: the same frames, the same submitted orders (a run must not rely on S3 between producers) |
 | `tests/test_pluto_jetstream_run.py` | whole runs (`buy_and_hold`, `cancel_orders`, `dividends`) with the bus of the run on a NATS JetStream stream: the frame is the in-memory one, exact (skipped without a server; `PLUTO_NATS_URL` to point elsewhere) |
+| `tests/test_bus_read_log.py` | `Bus.read_log` on every bus (in memory, serialising, fault-injecting, NATS): the whole log since the start, filtering by topic and producer, the bus's positions, `PositionTooOld` after a retention window, a trim or the NATS stream's limits |
+| `tests/test_pluto_metrics_recovery.py` | a metrics consumer dropped between ticks (once, several times, after the last tick) and rebuilt from `book.stream` with `start=Start.EARLIEST` gives the frame of the run without the crash, exact, in memory, serialising and over NATS; a trimmed stream is `PositionTooOld` |
 | `tests/test_pluto_direct_calls.py` | `book.stream` wire codec round-trip for every `events.StreamEvent` variant (including `Expiry` with `order_id=None`), plus component isolation: controller, broker side, strategy runtime and metrics consumer built only from their own inputs and per-component `Bus` facades over `SerializingBus`, matching standard runs bit-for-bit with zero transitive cross-component references (with direct and closure negative controls) |
 | `tests/test_jetstream_retry.py` | JetStream failure classification, `Nats-Msg-Id` deduplication and `duplicate_window`, order error under async ack failures, disconnect `_pending` clearing, reconnect timeout budget, fast `BusError` on permanent failures, and full runs / restarts recovering from transient connection drops |
 
