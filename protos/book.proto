@@ -1,0 +1,127 @@
+syntax = "proto3";
+
+import "google/protobuf/timestamp.proto";
+
+import "protos/assets.proto";
+
+// The stream of the book of a strategy on the bus (topic book.stream, key: the strategy id): one BookEvent per
+// pluto/broker_service/events.StreamEvent, and the conversion in both directions in pluto/broker_service/wire.py. Every
+// value is carried exactly (doubles, nanosecond timestamps, an absent value is absent, a whole amount stays whole), so that
+// a consumer's fold gives the book's own state bit for bit.
+
+// an order as the book holds it, every slot of zipline.finance.order.Order
+message BookOrder {
+    string id = 1;
+    string session_id = 2;
+    google.protobuf.Timestamp dt = 3;
+    google.protobuf.Timestamp created = 4;
+    optional string reason = 5;
+    Asset asset = 6;
+    double amount = 7;
+    double filled = 8;
+    double commission = 9;
+    int32 status = 10;                   // the order's own status (ORDER_STATUS), not the derived one
+    optional double stop = 11;
+    optional double limit = 12;
+    bool stop_reached = 13;
+    bool limit_reached = 14;
+    double direction = 15;
+    optional int64 broker_order_id = 16;
+}
+
+// a number that is whole in the engine (an amount traded as is) or a double
+message Number {
+    oneof value {
+        sint64 whole = 1;
+        double real = 2;
+    }
+}
+
+message BookTransaction {
+    Asset asset = 1;
+    Number amount = 2;
+    google.protobuf.Timestamp dt = 3;
+    double price = 4;
+    optional string order_id = 5;
+}
+
+message PriceMark {
+    uint32 sid = 1;
+    double price = 2;
+}
+
+message CashDividend {
+    Asset asset = 1;
+    double amount = 2;
+    google.protobuf.Timestamp pay_date = 3;
+}
+
+message StockDividendPayout {
+    Asset asset = 1;
+    Asset payment_asset = 2;
+    double ratio = 3;
+    google.protobuf.Timestamp pay_date = 4;
+}
+
+message SplitRatio {
+    Asset asset = 1;
+    double ratio = 2;
+}
+
+message OrderRejection {
+    BookOrder order = 1;
+    string reason = 2;
+}
+
+message BookFill {
+    BookOrder order = 1;
+    BookTransaction transaction = 2;
+    double commission = 3;
+}
+
+message BookCommission {
+    Asset asset = 1;
+    double cost = 2;
+}
+
+message PricesMarkedEvent {
+    google.protobuf.Timestamp dt = 1;
+    repeated PriceMark prices = 2;
+}
+
+message DividendsEvent {
+    google.protobuf.Timestamp dt = 1;
+    repeated CashDividend cash_dividends = 2;
+    repeated StockDividendPayout stock_dividends = 3;
+}
+
+message SplitEvent {
+    repeated SplitRatio splits = 1;
+}
+
+message ObservedEvent {
+    int32 clock_event = 1;                // protos.clock_pb2.EventType
+    google.protobuf.Timestamp dt = 2;
+}
+
+message BookEvent {
+    optional string strategy_id = 1;
+    uint64 sequence = 2;                  // per stream, 1, 2, 3, ... without gaps
+    string calendar_name = 3;
+    oneof event {
+        BookOrder order_accepted = 4;
+        BookOrder order_cancelled = 5;
+        BookOrder order_expired = 6;
+        OrderRejection order_rejected = 7;
+        BookOrder order_triggered = 8;
+        BookFill fill = 9;
+        BookCommission commission = 10;
+        PricesMarkedEvent prices_marked = 11;
+        DividendsEvent dividends = 12;
+        google.protobuf.Timestamp session_started = 13;
+        SplitEvent split = 14;
+        BookTransaction expiry = 15;
+        bool revalued = 16;               // set: the portfolio was revalued
+        ObservedEvent observed = 17;
+    }
+}
