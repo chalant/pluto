@@ -173,11 +173,16 @@ def _reachable(roots, stop_at):
         if oid in seen or oid in stop_ids:
             continue
         # skip runtime metadata and stack frames (caught exception tracebacks hold frames of the in-process test driver)
-        if isinstance(obj, (type, types.ModuleType, types.CodeType, types.BuiltinFunctionType,
-                            types.TracebackType, types.FrameType)):
+        if isinstance(obj, (type, types.ModuleType, types.CodeType, types.TracebackType, types.FrameType)):
             continue
         seen.add(oid)
 
+        if isinstance(obj, types.BuiltinFunctionType):
+            # follow bound C/builtin methods (e.g. other_list.append) without crossing into module namespaces
+            self_ = getattr(obj, '__self__', None)
+            if self_ is not None and not isinstance(self_, types.ModuleType):
+                stack.append(self_)
+            continue
         if isinstance(obj, types.MethodType):
             stack.append(obj.__self__)
             stack.append(obj.__func__)
@@ -189,8 +194,9 @@ def _reachable(roots, stop_at):
                 stack.extend(obj.__defaults__)
             if obj.__kwdefaults__:
                 stack.extend(obj.__kwdefaults__.values())
+            if obj.__dict__:
+                stack.append(obj.__dict__)
             continue
-
         for ref in gc.get_referents(obj):
             if id(ref) not in seen and id(ref) not in stop_ids:
                 stack.append(ref)
@@ -485,36 +491,67 @@ class ComponentIsolationTests(ZiplinePlutoFixture):
         behavior.add_data_portal(calendar_name, controller_dp)
         ctl = controller.Controller(controller_bus, behavior)
 
-        components = {
-            'controller': (
-                [ctl, behavior],
-                [('controller', ctl), ('behavior', behavior), ('driver', ctl._driver)],
-            ),
-            'broker': (
-                [manager, manager.broker, market],
-                [('manager', manager), ('broker', manager.broker), ('market', market)],
-            ),
-            'runtime': (
-                [controllable, process],
-                [('controllable', controllable), ('servicer', controllable._servicer), ('process', process)]
-                + [('endpoint_' + pid, ep) for pid, ep in controllable._endpoints.items()],
-            ),
-            'metrics': (
-                [metrics, tracker],
-                [('metrics', metrics), ('tracker', tracker), ('replica', metrics.replica)],
-            ),
-        }
+        def snapshot_components():
+            """Build roots and watched internals after the run so lazily populated state (e.g. replica.ledgers) is included."""
+            broker = manager.broker
+            broker_watched = [
+                ('manager', manager),
+                ('participant', manager._participant),
+                ('broker', broker),
+                ('books', broker._books),
+                ('market', market),
+            ]
+            for cal, ledger in sorted(broker._ledgers.items()):
+                broker_watched.append(('ledger_' + cal, ledger))
+                broker_watched.append(('position_tracker_' + cal, ledger.position_tracker))
+            for cal, blotter in sorted(broker._blotters.items()):
+                broker_watched.append(('blotter_' + cal, blotter))
 
-        return loop, ctl, metrics, tracker, inner, serialising, components, facades, alias
+            runtime_watched = [
+                ('controllable', controllable),
+                ('servicer', controllable._servicer),
+                ('inner_controllable', controllable._servicer._controllable),
+                ('process', process),
+            ] + [('endpoint_' + pid, ep) for pid, ep in sorted(controllable._endpoints.items())]
+
+            metrics_watched = [
+                ('metrics', metrics),
+                ('tracker', tracker),
+                ('replica', metrics.replica),
+            ]
+            for cal, ledger in sorted(metrics.replica.ledgers.items()):
+                metrics_watched.append(('replica_ledger_' + cal, ledger))
+                metrics_watched.append(('replica_position_tracker_' + cal, ledger.position_tracker))
+
+            return {
+                'controller': (
+                    [ctl, behavior, loop],
+                    [('controller', ctl), ('behavior', behavior), ('driver', ctl._driver), ('loop', loop)],
+                ),
+                'broker': (
+                    [manager, manager._participant, broker, market],
+                    broker_watched,
+                ),
+                'runtime': (
+                    [controllable, process],
+                    runtime_watched,
+                ),
+                'metrics': (
+                    [metrics, tracker],
+                    metrics_watched,
+                ),
+            }
+
+        return loop, ctl, metrics, tracker, inner, serialising, snapshot_components, facades, alias
 
     def test_reachability_check_catches_direct_and_closure_references(self):
         bus = InMemoryBus()
         f1, f2 = _ComponentBus(bus), _ComponentBus(bus)
         comp_a = types.SimpleNamespace(bus=f1)
-        comp_b = types.SimpleNamespace(bus=f2)
+        comp_b = types.SimpleNamespace(bus=f2, items=[])
         components = {
             'a': ([comp_a], [('root', comp_a)]),
-            'b': ([comp_b], [('root', comp_b)]),
+            'b': ([comp_b], [('root', comp_b), ('items', comp_b.items)]),
         }
 
         _assert_isolated(self, components, (f1, f2))
@@ -529,15 +566,28 @@ class ComponentIsolationTests(ZiplinePlutoFixture):
         comp_a.callback = lambda: comp_b
         with self.assertRaisesRegex(AssertionError, r'a reaches b\.root'):
             _assert_isolated(self, components, (f1, f2))
+        del comp_a.callback
 
+        # negative control 3: bound builtin/C method holding another component's mutable container
+        comp_a.cb = comp_b.items.append
+        with self.assertRaisesRegex(AssertionError, r'a reaches b\.items'):
+            _assert_isolated(self, components, (f1, f2))
+        del comp_a.cb
+
+        # negative control 4: reference stashed on a function's __dict__
+        def fn():
+            return None
+        fn.leaked = comp_b
+        comp_a.fn = fn
+        with self.assertRaisesRegex(AssertionError, r'a reaches b\.root'):
+            _assert_isolated(self, components, (f1, f2))
     @parameterized.expand([
         ('buy_and_hold', examples.EXAMPLE_MODULES),
         ('dividends', SCENARIO_MODULES),
         ('cancel_orders', SCENARIO_MODULES),
     ])
     def test_isolated_components_match_standard_run_exactly(self, name, modules):
-        loop, ctl, metrics, tracker, inner, serialising, components, facades, _ = self._run_isolated(name, modules)
-
+        loop, ctl, metrics, tracker, inner, serialising, snapshot_components, facades, _ = self._run_isolated(name, modules)
         for _ in loop.start(ctl):
             pass
         metrics.raise_if_failed()
@@ -549,8 +599,9 @@ class ComponentIsolationTests(ZiplinePlutoFixture):
         self.assertEqual(serialising.dead_letters(), ())
 
         # after the whole run, no component holds any transitive reference to any other component
+        components = snapshot_components()
+        self.assertTrue(any(label.startswith('replica_ledger_') for label, _ in components['metrics'][1]))
         _assert_isolated(self, components, facades)
-
         # exact parity with the standard harness run
         ref_alias = 'ref_{}_{}'.format(name, next(RUNS))
         reference_frame = _run(
@@ -575,6 +626,13 @@ class ComponentIsolationTests(ZiplinePlutoFixture):
         reached = _reachable([controllable, process], stop_at=(bus,))
         self.assertNotIn(id(manager), reached)
         self.assertNotIn(id(manager.broker), reached)
+        self.assertNotIn(id(manager._participant), reached)
+
+    def test_in_memory_stub_rejects_non_bus_argument(self):
+        for bad in (None, object(), types.SimpleNamespace(bus='not-a-bus')):
+            with self.subTest(bad=bad), self.assertRaises(TypeError):
+                in_memory.InMemoryControllableStub(
+                    self._pluto_tempdir, 'backtesting', bad, running_behavior.Blocking())
 
     def test_isolated_failing_metrics_stops_controller_via_bus(self):
         calls = []
@@ -591,9 +649,8 @@ class ComponentIsolationTests(ZiplinePlutoFixture):
             tracker.end_of_session = failing_end_of_session
             return tracker
 
-        loop, ctl, metrics, _, inner, serialising, components, facades, _ = self._run_isolated(
+        loop, ctl, metrics, _, inner, serialising, snapshot_components, facades, _ = self._run_isolated(
             'market_orders', SCENARIO_MODULES, tracker_wrapper=wrap)
-
         with self.assertRaisesRegex(
                 metrics_consumer.MetricsError,
                 r'metrics consumer failed at event \d+ of the stream of the book: RuntimeError: isolated tracker failure'):
@@ -604,8 +661,7 @@ class ComponentIsolationTests(ZiplinePlutoFixture):
         self.assertEqual(inner.topics().get(phases.METRICS_FAILED_TOPIC), 1)
         self.assertTrue(all(isinstance(payload, bytes) for _, _, payload in inner.published))
         self.assertEqual(serialising.dead_letters(), ())
-        _assert_isolated(self, components, facades)
-
+        _assert_isolated(self, snapshot_components(), facades)
 
 if __name__ == '__main__':
     unittest.main()

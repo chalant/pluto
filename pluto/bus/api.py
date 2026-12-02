@@ -7,7 +7,7 @@ Every implementation (in-memory, serialising wrapper, log-backed networked bus) 
 import enum
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, NamedTuple, Protocol
+from typing import Any, NamedTuple, Protocol, runtime_checkable
 
 
 class BusError(Exception):
@@ -189,6 +189,7 @@ class Subscription(Protocol):
         """Stop deliveries; messages still queued for it are dropped. Idempotent, also after `Bus.close`."""
 
 
+@runtime_checkable
 class Bus(Protocol):
     def publish(
         self,

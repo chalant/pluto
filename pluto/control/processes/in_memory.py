@@ -1,3 +1,4 @@
+from pluto.bus import Bus
 from pluto.finance.broker import broker_stub
 
 from pluto.control.controllable import server
@@ -107,10 +108,13 @@ class InMemoryControllableStub(stub.ControllableStub):
         Parameters
         ----------
         bus: pluto.bus.Bus
-            The bus of the run, the runtime's only link to the controller and the broker side. The in-process wiring may
-            give any object that has it as ``.bus`` (the harness gives the strategy manager): only ``.bus`` is read.
+            The bus of the run, the runtime's only link to the controller and the broker side.
         """
-        self._bus = getattr(bus, 'bus', bus)
+        # compatibility bridge for the protected tests/test_pluto_examples.py harness, which passes StrategyManager
+        resolved = bus if isinstance(bus, Bus) else getattr(bus, 'bus', None)
+        if not isinstance(resolved, Bus):
+            raise TypeError('expected a Bus (or an object exposing .bus), got {!r}'.format(type(bus).__name__))
+        self._bus = resolved
         self._endpoints = {}
         self._servicer = server.ControllableService(
             directory,
