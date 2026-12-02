@@ -9,7 +9,7 @@ import pandas as pd
 from pluto.bus import Envelope, InMemoryBus, SerializingBus
 from pluto.control import phases
 
-from protos import broker_pb2, clock_pb2, phases_pb2
+from protos import book_pb2, broker_pb2, clock_pb2, phases_pb2
 
 LOG = logbook.Logger('test')
 PhaseError = phases.PhaseError
@@ -393,6 +393,20 @@ class InMemoryPhaseDriverTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 5)
 
 
+    def test_done_of_returns_the_accepted_done_carrying_held_positions(self):
+        bus = InMemoryBus()
+        held = [phases_pb2.HeldPositions(calendar_name='XNYS', sids=[1, 2])]
+        FakeParticipant(bus, 'broker', phases.ACCOUNT, work=lambda: held)
+        driver = phases.PhaseDriver(bus)
+
+        driver.drive(phases.ACCOUNT, phases_pb2.AccountEvent(clock=clock_event()), TS_NS, ('broker',))
+
+        done = driver.done_of(phases.ACCOUNT, 'broker')
+        self.assertIsNotNone(done)
+        self.assertEqual([(h.calendar_name, list(h.sids)) for h in done.held], [('XNYS', [1, 2])])
+        self.assertIsNone(driver.done_of(phases.ACCOUNT, 'other'))
+        self.assertIsNone(driver.done_of(phases.BOOK, 'broker'))
+
 class CodecTests(unittest.TestCase):
     def test_every_message_survives_a_serialising_bus(self):
         messages = {
@@ -406,9 +420,16 @@ class CodecTests(unittest.TestCase):
                                         calendar_name='XNYS'),
                 last_sale_prices=[broker_pb2.AssetPrice(sid=2, price=0.1)]),
             'AccountEvent': phases_pb2.AccountEvent(clock=clock_event()),
-            'PhaseDone': phases_pb2.PhaseDone(phase='phase.trade', participant='aaa', orders=3, error='e'),
+            'PhaseDone': phases_pb2.PhaseDone(
+                phase='phase.trade', participant='aaa', orders=3, error='e',
+                held=[phases_pb2.HeldPositions(calendar_name='XNYS', sids=[1, 2])]),
             'SubmitEvent': phases_pb2.SubmitEvent(
                 clock=clock_event(), runtimes=[phases_pb2.RuntimeOrders(participant='aaa', orders=2, batches=1)]),
+            'RuntimeRegistered': phases_pb2.RuntimeRegistered(process_id='aaa'),
+            'MetricsFailed': phases_pb2.MetricsFailed(sequence=7, error='ValueError: bad'),
+            'BookEvent': book_pb2.BookEvent(
+                strategy_id='aaa', sequence=3, calendar_name='XNYS',
+                observed=book_pb2.ObservedEvent(clock_event=clock_pb2.SESSION_END, dt=phases.proto_timestamp(TS))),
         }
         self.assertEqual(set(messages), set(phases.message_types()))
 
