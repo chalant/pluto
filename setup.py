@@ -82,6 +82,7 @@ setup(
     description="A backtester and live trader for financial algorithms.",
     entry_points={
         "console_scripts": [
+            "pluto = pluto.__main__:main",
             "zipline = zipline.__main__:main",
         ],
     },

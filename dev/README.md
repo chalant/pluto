@@ -40,9 +40,40 @@ SimulationLoop (24/7 clock)                   pluto/control/loop/simulation_loop
              one Controllable per strategy: pluto TradingAlgorithm, clock, pipeline
 ```
 
-`tests/test_pluto_examples.py` (helpers in `pluto/test_utils/test_utils.py`) wires it up for
-the five strategies in `pluto/examples/` on the `test` bundle (`pluto/data/bundles/test.py`,
-bcolz data from `tests/resources/example_data.tar.gz`).
+`pluto/backtest.py` is the composition root of a run (`pluto run`, below): it builds each component from its own inputs
+and the bus of the run. `tests/test_pluto_examples.py` builds the same components itself (helpers in
+`pluto/test_utils/test_utils.py`, which drive them with `backtest.drive`) for the five strategies in `pluto/examples/` on
+the `test` bundle (`pluto/data/bundles/test.py`, bcolz data from `tests/resources/example_data.tar.gz`).
+
+## Running a strategy
+
+```bash
+pluto ingest test                                     # Zipline's example data into ~/.pluto (once)
+pluto run pluto/examples/dual_moving_average.py -s 2011-01-01 -e 2012-12-31 -o dma.pkl
+```
+
+`pluto run STRATEGY_FILE` backtests a strategy script from `--start` to `--end` (both days included) through the
+controller, the broker service, the strategy's runtime and the metrics consumer, prints a summary (sessions, total return,
+maximum drawdown, Sharpe ratio, ending value, run time) and with `-o FILE` writes the daily performance frame as a pandas
+pickle, as `zipline run -o` does (`pluto.finance.metrics.performance.PerformanceTracker`: Zipline's daily packet plus the
+cumulative risk metrics). Flags: `--capital-base` (10,000,000 by default, as `zipline run`), `--max-leverage`,
+`--profile`, `--universe`, `--root` (Pluto's directory, `~/.pluto` by default), `--bus memory|nats` and `--nats-url`
+(`--bus nats` runs on a NATS JetStream stream that is deleted at the end). `python -m pluto` is the same command.
+
+Costs are not the script's (the owner's rule; the vault's "Environment Profile" is a proposal): `--profile` names them.
+`zipline-default`, the default, has the cost models `zipline run` uses (Zipline's blotter defaults: `PerShare()`,
+`FixedBasisPointsSlippage()`, and for futures `PerContract` and `VolatilityVolumeShare`); `zipline-examples` has those of
+Zipline's example tests (`PerShare(cost=0.0075, min_trade_cost=1.0)`, `VolumeShareSlippage()`), with which every
+example's stored results were computed (`tests/test_pluto_run_command.py` checks the command against them, rtol=0,
+atol=0).
+
+Supported today: daily bars only (minute mode is not checked against Zipline and is refused), the `test` universe only
+(9 US equities, 2004 to 2014; a run outside its data is refused), one strategy per run, in one process. A user error (a
+missing file, a syntax error in the script, a universe not ingested, dates out of order or outside the data) prints a
+message and exits with a non-zero code; an error raised by the strategy's own code keeps its traceback.
+
+The script is stored as `<root>/strategies/<file name without .py>.py`; a different script with the same file name
+replaces it, so a run always runs the file it was given.
 
 ## How a run is driven: phases on the bus
 
@@ -59,13 +90,13 @@ The metrics are not a phase. Every write of the book is published by `BrokerPart
 as a protobuf `BookEvent` (`protos/book.proto`, `pluto/broker_service/wire.py`). The metrics consumer
 (`pluto/finance/metrics/consumer.py`) subscribes to `book.stream` on the bus, folds the stream into its own copy (`Replica`)
 and, at each `Observed` event (SESSION_START, MINUTE_END, SESSION_END), calls its tracker with that copy's ledger (the
-harness's tracker is `test_utils.TestMetricsTracker`). A failure of the tracker never interrupts a write of the book: it is
+run's tracker is `pluto.finance.metrics.performance.PerformanceTracker`). A failure of the tracker never interrupts a write of the book: it is
 logged with its traceback, recorded in `consumer.error`, and published on `metrics.failed` (`MetricsFailed`). The
 controller—which subscribes to `metrics.failed`—checks it after the book phase of each tick: when the metrics consumer runs in
 the same process on an undelayed bus, a simulated run stops on the exact tick of the failure with a `MetricsError`; otherwise
-(delayed delivery or another process) it stops on the first tick after `metrics.failed` is read. At run end, the harness
-(`StrategyTester.run`) polls the bus until `metrics.replica.sequence` reaches the broker's final stream sequence (or the
-consumer failed), bounded by `phases.DEFAULT_TIMEOUT`, before reading `tracker.frame()`. (Target in live, not implemented:
+(delayed delivery or another process) it stops on the first tick after `metrics.failed` is read. At run end,
+`StreamMetrics.drain` (called by `backtest.drive`) polls the bus until `metrics.replica.sequence` reaches the broker's final
+stream sequence (or the consumer failed), bounded by the controller's phase timeout, before `tracker.frame()` is read. (Target in live, not implemented:
 trading continues, an alert is raised, the consumer restarts and replays from its last position.)
 
 | phase (rank) | topic | published | subscribers | `done` |
@@ -149,8 +180,8 @@ There is no strategy database. A run's strategy script is the file
 packets are gone: the metrics are computed from the stream of the book).
 `pluto.setup.directory_setup.create_directory(root)` creates the layout, and
 `directory_setup.add_strategy_script(root_dir, name, source_path)` copies a script into place
-(`FileExistsError` if the file exists); `TestClient.add_strategy` and `install-examples` use
-it. The strategy store concept (names, metadata, sessions, status, templates) will be
+(a script already stored under the name is replaced when its content differs); `pluto run` and `TestClient.add_strategy`
+use it. The strategy store concept (names, metadata, sessions, status, templates) will be
 redesigned.
 
 ## Environment
@@ -160,7 +191,7 @@ Python 3.13 (tested with 3.13.16) with the exact versions of `etc/requirements-p
 [`uv`](https://docs.astral.sh/uv/) and build the Cython extensions:
 
 ```bash
-dev/setup_env.sh ~/.cache/pluto-dev/env313        # uv venv + uv pip sync + build_ext --inplace
+dev/setup_env.sh ~/.cache/pluto-dev/env313        # uv venv + uv pip sync + build_ext --inplace + the pluto command
 ```
 
 A C compiler is needed (`bcolz-zipline` has no wheel for 3.13 and builds from its sdist; the
@@ -251,6 +282,7 @@ $ENV/bin/python -m pytest -p no:randomly tests
 | `tests/test_pluto_metrics_recovery.py` | a metrics consumer dropped between ticks (once, several times, after the last tick) and rebuilt from `book.stream` with `start=Start.EARLIEST` gives the frame of the run without the crash, exact, in memory, serialising and over NATS; a trimmed stream is `PositionTooOld` |
 | `tests/test_pluto_direct_calls.py` | `book.stream` wire codec round-trip for every `events.StreamEvent` variant (including `Expiry` with `order_id=None`), plus component isolation: controller, broker side, strategy runtime and metrics consumer built only from their own inputs and per-component `Bus` facades over `SerializingBus`, matching standard runs bit-for-bit with zero transitive cross-component references (with direct and closure negative controls) |
 | `tests/test_jetstream_retry.py` | JetStream failure classification, `Nats-Msg-Id` deduplication and `duplicate_window`, order error under async ack failures, disconnect `_pending` clearing, reconnect timeout budget, fast `BusError` on permanent failures, and full runs / restarts recovering from transient connection drops |
+| `tests/test_pluto_run_command.py` | `pluto run` on each example writes the frame of Zipline's run of it (the stored results, rtol=0, atol=0, `--profile zipline-examples`); the default profile has `zipline run`'s cost models; `python -m pluto` as a process; the same run over NATS; a script run again, another script with the same file name; the user errors (not ingested, minute, missing file, syntax error, dates out of order or outside the data, not a date) |
 
 Tolerance policy: **Pluto against the vendored Zipline is exact** (`rtol=0, atol=0`), on every
 common column of the five examples and of the scenarios; against the stored expected set
@@ -284,6 +316,3 @@ against the vendored package, see `PY313_PROGRESS.md` and `LEFTOVERS_PROGRESS.md
 
 - the gRPC services (`pluto/control/controllable/server.py`, `pluto/interface/`, `dev/cli.py`),
 - live and paper trading.
-
-`python __main__.py install-examples` (from the repository root) copies the examples to
-`~/.pluto/strategies/<name>.py` (existing files are kept) and ingests the test bundle.

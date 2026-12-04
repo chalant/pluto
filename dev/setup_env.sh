@@ -1,5 +1,6 @@
 #!/bin/bash
-# Create the Python 3.13 environment for Pluto and build the Cython extensions in place.
+# Create the Python 3.13 environment for Pluto, build the Cython extensions in place and
+# install the `pluto` command.
 #
 #   dev/setup_env.sh [ENV_DIR]      (default: ~/.cache/pluto-dev/env313)
 #
@@ -26,5 +27,9 @@ fi
 
 uv pip sync --python "$ENV_DIR/bin/python" "$REPO/etc/requirements-py313.txt"
 
-(cd "$REPO" && "$ENV_DIR/bin/python" setup.py build_ext --inplace -j 8)
+# an editable install in compat mode: it builds the extensions in place and puts the repository
+# on the path (the top-level `directory`, `protos` and `structs` modules are not packaged), and
+# installs the `pluto` and `zipline` commands; after the sync, which removes what it did not install
+(cd "$REPO" && uv pip install --python "$ENV_DIR/bin/python" --no-deps --no-build-isolation \
+    --config-settings editable_mode=compat -e .)
 echo "environment ready: $ENV_DIR"
