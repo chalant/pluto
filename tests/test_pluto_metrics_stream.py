@@ -1,8 +1,8 @@
 """The metrics are computed from the event stream of the book.
 
 ``pluto.finance.metrics.consumer.StreamMetrics`` reads the stream the broker service publishes on the bus, folds it into its own copy of
-the book and reads it at the observation points (``events.Observed``): the harness (``StrategyTester.run``) feeds its
-tracker (``test_utils.TestMetricsTracker``) this way, and the equality tests (examples, oracle, scenarios) compare what
+the book and reads it at the observation points (``events.Observed``): a run (``pluto.backtest.drive``) feeds its
+tracker (``pluto.finance.metrics.performance.PerformanceTracker``) this way, and the equality tests (examples, oracle, scenarios) compare what
 it computes with Zipline's and with the stored results, exactly. Here: every run of the 5 examples and 21 scenarios is
 computed from its whole stream; a consumer that reads once more than the book revalued does not give the same frame; the
 observation points of the stream; a failing tracker stops a simulated run at its tick with a metrics error, the book
@@ -19,11 +19,11 @@ from unittest import mock
 import logbook
 import pandas as pd
 
-from pluto import examples
+from pluto import backtest, examples
 from pluto.broker_service import events, service, stream
 from pluto.bus import DeadLetter, Envelope, InMemoryBus
 from pluto.control import phases
-from pluto.finance.metrics import consumer as metrics_consumer
+from pluto.finance.metrics import consumer as metrics_consumer, performance
 from pluto.test_utils import test_utils
 
 from protos.clock_pb2 import MINUTE_END, SESSION_END, SESSION_START
@@ -102,12 +102,12 @@ def run_with_consumers(pluto_tempdir, name, environ, modules=ALL_MODULES):
     _RecordedConsumer.created.clear()
     _RecordedConsumer.twins.clear()
     extras = []
-    original_init = test_utils.TestMetricsTracker.__init__
+    original_init = performance.PerformanceTracker.__init__
 
     def init(self, *args, **kwargs):
         original_init(self, *args, **kwargs)
 
-        twin = test_utils.TestMetricsTracker.__new__(test_utils.TestMetricsTracker)
+        twin = performance.PerformanceTracker.__new__(performance.PerformanceTracker)
         original_init(twin, *args, **kwargs)
 
         _RecordedConsumer.twins.append(twin)
@@ -115,7 +115,7 @@ def run_with_consumers(pluto_tempdir, name, environ, modules=ALL_MODULES):
 
     with mock.patch.object(service, 'BrokerService', _RecordingService), \
             mock.patch.object(metrics_consumer, 'StreamMetrics', _RecordedConsumer), \
-            mock.patch.object(test_utils.TestMetricsTracker, '__init__', init):
+            mock.patch.object(performance.PerformanceTracker, '__init__', init):
         tracker = _run(pluto_tempdir, name, environ, modules=modules)
 
     [broker] = _RecordingService.created
@@ -186,7 +186,7 @@ class StreamMetricsRunTests(ZiplinePlutoFixture):
     def test_a_failing_tracker_stops_the_run_at_its_tick(self):
         failing_session = 5
         calls = []
-        original = test_utils.TestMetricsTracker.end_of_session
+        original = performance.PerformanceTracker.end_of_session
 
         def end_of_session(tracker, ts, calendar_name, ledger):
             calls.append(ts)
@@ -202,7 +202,7 @@ class StreamMetricsRunTests(ZiplinePlutoFixture):
 
         with logbook.TestHandler() as log_handler, \
                 mock.patch.object(service, 'BrokerService', _RecordingService), \
-                mock.patch.object(test_utils.TestMetricsTracker, 'end_of_session', end_of_session):
+                mock.patch.object(performance.PerformanceTracker, 'end_of_session', end_of_session):
             with self.assertRaises(metrics_consumer.MetricsError) as raised:
                 _run(self._pluto_tempdir, alias, self._environ, modules={alias: ALL_MODULES['market_orders']})
 
@@ -391,10 +391,11 @@ class HarnessTests(unittest.TestCase):
         # a loop without ticks: the controller is never driven, so nothing but the check after the loop can raise
         loop = types.SimpleNamespace(start=lambda process: iter(()), start_dt=START)
         benchmark_source = types.SimpleNamespace(daily_returns_series=pd.Series([0.0, 0.0]))
-        ctl_stub = None if phase_timeout is None else types.SimpleNamespace(phase_timeout=phase_timeout)
+        ctl_stub = types.SimpleNamespace(
+            phase_timeout=phases.DEFAULT_TIMEOUT if phase_timeout is None else phase_timeout, close=lambda: None)
 
         with mock.patch.object(metrics_consumer, 'StreamMetrics', consumer_class), \
-                mock.patch.object(test_utils.controller, 'Controller', lambda *args: ctl_stub):
+                mock.patch.object(backtest.controller, 'Controller', lambda *args: ctl_stub):
             return test_utils.StrategyTester(None, None, 'strategy', manager).run(
                 loop, benchmark_source, [START, DT], None, None, CAPITAL, None)
 
@@ -440,7 +441,7 @@ class HarnessTests(unittest.TestCase):
                 metrics_consumer.StreamMetrics, broker_sequence=5, bus=DeadLetterNetworkedBus(), phase_timeout=60.0)
 
     def test_a_run_without_error_returns_the_tracker(self):
-        self.assertIsInstance(self._run(metrics_consumer.StreamMetrics), test_utils.TestMetricsTracker)
+        self.assertIsInstance(self._run(metrics_consumer.StreamMetrics), performance.PerformanceTracker)
 
 if __name__ == '__main__':
     unittest.main()

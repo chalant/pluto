@@ -31,7 +31,7 @@ from pluto.bus import InMemoryBus, SeededFaultBus, SerializingBus
 from pluto.bus.faults import FaultConfig, FaultKind
 from pluto.control import phases
 from pluto.control.controller import controller, process_manager
-from pluto.finance.metrics import consumer
+from pluto.finance.metrics import consumer, performance
 from pluto.test_utils import test_utils
 from tests.pluto_scenarios import SCENARIO_MODULES
 from tests.test_pluto_examples import _run
@@ -185,7 +185,7 @@ class FaultRunTests(ZiplinePlutoFixture):
         for seed in (1, 2, 3):
             with self.subTest(seed=seed):
                 calls = []
-                original = test_utils.TestMetricsTracker.end_of_session
+                original = performance.PerformanceTracker.end_of_session
 
                 def end_of_session(tracker, ts, calendar_name, ledger):
                     calls.append(ts)
@@ -193,7 +193,7 @@ class FaultRunTests(ZiplinePlutoFixture):
                         raise RuntimeError('delayed tracker failure')
                     return original(tracker, ts, calendar_name, ledger)
 
-                with mock.patch.object(test_utils.TestMetricsTracker, 'end_of_session', end_of_session):
+                with mock.patch.object(performance.PerformanceTracker, 'end_of_session', end_of_session):
                     frame, error = self.run_over(
                         'buy_and_hold',
                         FaultConfig(release_on_poll=True, delay=0.5, max_delay=20),
@@ -228,13 +228,13 @@ class FaultRunTests(ZiplinePlutoFixture):
         for seed in (1, 2, 3):
             with self.subTest(seed=seed):
                 caught_behind = []
-                original_drain = test_utils._drain_metrics
+                original_drain = consumer.StreamMetrics.drain
 
-                def spy_drain(bus, metrics, target_sequence, timeout):
+                def spy_drain(metrics, target_sequence, timeout):
                     caught_behind.append((metrics.replica.sequence, target_sequence))
-                    return original_drain(bus, metrics, target_sequence, timeout)
+                    return original_drain(metrics, target_sequence, timeout)
 
-                with mock.patch.object(test_utils, '_drain_metrics', spy_drain):
+                with mock.patch.object(consumer.StreamMetrics, 'drain', spy_drain):
                     frame, error = self.run_over(
                         'buy_and_hold',
                         FaultConfig(release_on_poll=True, delay=1.0, max_delay=50),

@@ -281,6 +281,37 @@ class ClassificationTests(unittest.TestCase):
         self.assertEqual(publish_calls, 1)
         self.assertEqual(log.read_calls, 1)
 
+    def test_a_publish_interrupted_after_its_append_still_closes_the_log(self):
+        """Ctrl-C between the append and the receipt's bookkeeping: closing the bus fails with a `BusError` and still
+        closes the log (with JetStream: deletes the stream of the run)."""
+        class InterruptedLog:
+            first_position = 1
+            closed = False
+
+            def __init__(self) -> None:
+                self.appended = []
+
+            def append(self, topic: str, data: bytes) -> None:
+                self.appended.append((topic, data))
+                raise KeyboardInterrupt  # the message was sent; the interrupt arrives before publish returns
+
+            def read_new(self, wait: float = 0.0, complete: bool = True):
+                appended, self.appended = self.appended, []
+                return [(1, topic, data, 1) for topic, data in appended]
+
+            def close(self) -> None:
+                self.closed = True
+
+        log = InterruptedLog()
+        bus = LogBus(log)
+        with self.assertRaises(KeyboardInterrupt):
+            bus.publish("t", b"1", type="t", logical_ts=0, producer_id="p")
+
+        with self.assertRaises(BusError) as raised:
+            bus.close()
+        self.assertTrue(log.closed)
+        self.assertIn("the end of the log could not be read", str(raised.exception))
+
 
 class _StubBroker:
     """In-memory stand-in for a JetStream stream + pull consumer + nats Client for deterministic unit tests."""

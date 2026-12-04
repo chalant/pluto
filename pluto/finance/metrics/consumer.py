@@ -16,6 +16,8 @@ A failure of the tracker (or of the fold) never reaches the book's write that pu
 right. What a run does with it is the run's policy: a simulated run stops (the controller, which listens to
 ``metrics.failed``, raises ``MetricsError`` after the book phase of the tick).
 """
+import time
+
 import logbook
 from typing import Protocol
 
@@ -88,6 +90,53 @@ class StreamMetrics(object):
         if self._subscription is not None:
             self._subscription.cancel()
             self._subscription = None
+
+    def drain(self, target_sequence: int, timeout: float | None) -> None:
+        """At the end of a run, before its results are read: reads the bus until this consumer has folded the book's
+        event ``target_sequence`` (the broker service's last), or failed, bounded by ``timeout`` seconds. Trailing writes
+        of the last tick may still be in flight on a delayed or networked bus, and an error of the last tick's submit phase
+        is not checked by the controller. Raises ``MetricsError`` if the consumer failed or did not get there (the
+        message says why: dead letters, the timeout, or a bus on which nothing more can arrive)."""
+        bus = self._bus
+        deadline = None if timeout is None else time.monotonic() + timeout
+        looked = False
+        timed_out = False
+        dead = []
+
+        while self.error is None and self._replica.sequence < target_sequence:
+            bus.run_until_idle()
+            dead = [letter for letter in bus.dead_letters() if letter.envelope.topic == phases.BOOK_STREAM_TOPIC]
+            if self.error is not None or self._replica.sequence >= target_sequence or dead:
+                break
+            if not bus.networked:
+                break
+            wait = phases.POLL_SLICE if deadline is None else min(phases.POLL_SLICE, deadline - time.monotonic())
+            if wait <= 0 and not looked:
+                looked = True
+                bus.poll(0)
+                continue
+            if wait <= 0:
+                timed_out = True
+                break
+            bus.poll(wait)
+
+        self.raise_if_failed()
+        if self._replica.sequence < target_sequence:
+            if dead:
+                reasons = '; '.join(
+                    'dead-lettered on {} after {} attempts: {}: {}'.format(
+                        letter.envelope.topic, letter.attempts, letter.error_type, letter.error_message)
+                    for letter in dead)
+                detail = ' ({})'.format(reasons)
+            elif timed_out:
+                detail = ' (timed out within {:g} s)'.format(timeout)
+            elif not bus.networked:
+                detail = ' (bus is not networked; no further deliveries can arrive)'
+            else:
+                detail = ''
+            raise MetricsError(
+                'the metrics consumer stopped at event {} of the stream of the book (expected {}){}'.format(
+                    self._replica.sequence, target_sequence, detail))
 
     def _on_message(self, delivery: Delivery) -> None:
         envelope = delivery.envelope
