@@ -298,11 +298,13 @@ class RunCommandOverNatsTests(_Command, unittest.TestCase):
     @parameterized.expand([('once', False), ('twice', True)])
     def test_an_interrupted_run_deletes_its_stream(self, _, twice):
         before = _stream_names()
-        during = []
+        during = set()
         self.interrupt(signal.SIGINT, '--bus', 'nats', twice=twice,
-                       while_running=lambda: during.extend(_stream_names() - before))
-        self.assertEqual(len(during), 1)  # the run's stream, while it ran
-        self.assertEqual(_stream_names() - before, set())
+                       while_running=lambda: during.update(_stream_names() - before))
+        # the run's stream existed while it ran, and none of the streams that appeared then is left (another process on
+        # the server may add its own; only one that outlives this check could fail it)
+        self.assertTrue(during)
+        self.assertEqual(during & _stream_names(), set())
 
 
 def _stream_names():
