@@ -25,7 +25,7 @@ from pluto.data import caching
 from pluto.data.universes import core as uni_core
 from pluto.finance.blotter import simulation_blotter
 from pluto.finance.markets import market_simulation
-from pluto.finance.metrics import consumer as metrics_consumer
+from pluto.finance.metrics import consumer as metrics_consumer, performance
 from pluto.setup import directory_setup
 from pluto.sources import benchmark_source as source
 from pluto.test_utils import test_utils
@@ -92,8 +92,7 @@ class _Run(object):
         self.loop.add_clock(CALENDAR)
 
     def build_metrics(self, start):
-        tracker = test_utils.TestMetricsTracker(
-            self._alias, self._benchmark, self._calendar.sessions, self._stp.capital, self._calendar)
+        tracker = performance.PerformanceTracker(self._benchmark, self._calendar.sessions, self._stp.capital, self._calendar)
         start_dt = simulation_loop.SimulationLoop(self._stp.start, self._stp.end, self._stp.data_frequency).start_dt
         metrics = metrics_consumer.StreamMetrics(start_dt, self._stp.capital, tracker)
         metrics.subscribe(self.bus, start=start)
@@ -114,8 +113,7 @@ class _Run(object):
             if ticks in crash_after:
                 self.crash_metrics()
             ticks += 1
-        test_utils._drain_metrics(self.bus, self.metrics, self.manager.broker.sequence, self.ctl.phase_timeout)
-        self.metrics.raise_if_failed()
+        self.metrics.drain(self.manager.broker.sequence, self.ctl.phase_timeout)
         for metrics, sequence in self.dropped:
             assert metrics.replica.sequence == sequence, 'a closed metrics consumer went on folding the stream'
         return self.tracker.frame(), ticks

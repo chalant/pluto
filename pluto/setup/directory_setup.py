@@ -1,3 +1,4 @@
+import filecmp
 import shutil
 
 from os import path
@@ -36,15 +37,12 @@ def add_strategy_script(root_dir, name, source_path):
 
     ControllableService.Initialize reads the script of strategy <name> from
     that file (interim convention: no strategy database; the strategy store
-    will be redesigned). Raises FileExistsError if the file exists.
+    will be redesigned). A script already stored under <name> is replaced when
+    its content differs, so a run always runs the script it was given.
     """
-    strategies_dir = root_dir.get_directory('strategies')
-
-    if path.exists(path.join(strategies_dir.path, name + '.py')):
-        raise FileExistsError('Strategy of name {} already exists'.format(name))
-
-    fl = strategies_dir.add_file(name, 'py')
-    shutil.copyfile(source_path, fl.path)
+    fl = root_dir.get_directory('strategies').add_file(name, 'py')
+    if not (path.exists(fl.path) and filecmp.cmp(fl.path, source_path, shallow=False)):
+        shutil.copyfile(source_path, fl.path)
     return fl
 
 

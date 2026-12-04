@@ -49,7 +49,8 @@ class TestBundleLoader(AbstractBundleLoader):
     def __init__(self, dir_interface, environ=None):
         self._environ = environ if environ else {}
 
-        root_dir = dir_interface.get_directory('data').get_directory('test')
+        # add_directory also finds a directory ingested by another process (get_directory knows only this process's)
+        root_dir = dir_interface.get_directory('data').add_directory('test')
 
         self._environ.setdefault(
             'ZIPLINE_ROOT',

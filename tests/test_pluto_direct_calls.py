@@ -39,7 +39,7 @@ from pluto.data.universes import core as uni_core
 from pluto.finance.blotter import simulation_blotter
 from pluto.finance.broker import broker_setup as bks
 from pluto.finance.markets import market_simulation
-from pluto.finance.metrics import consumer as metrics_consumer
+from pluto.finance.metrics import consumer as metrics_consumer, performance
 from pluto.setup import engine_setup, run_setup
 from pluto.sources import benchmark_source as source
 from pluto.test_utils import test_utils
@@ -507,7 +507,7 @@ class ComponentIsolationTests(ZiplinePlutoFixture):
         loop = simulation_loop.SimulationLoop(stp.start, stp.end, stp.data_frequency)
         loop.add_clock(calendar_name)
         benchmark_source = source.SimulationBenchmarkSource(calendar, calendar.sessions, uni.benchmark, 150)
-        tracker = test_utils.TestMetricsTracker(alias, benchmark_source, calendar.sessions, stp.capital, calendar)
+        tracker = performance.PerformanceTracker(benchmark_source, calendar.sessions, stp.capital, calendar)
         if tracker_wrapper is not None:
             tracker = tracker_wrapper(tracker)
         metrics = metrics_consumer.StreamMetrics(loop.start_dt, stp.capital, tracker)
