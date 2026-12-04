@@ -18,8 +18,6 @@ from importlib import import_module
 
 from parameterized import parameterized
 
-from directory import utils as tdr
-
 from zipline import examples as zipline_examples
 from zipline.testing import core
 
@@ -27,7 +25,7 @@ from pluto import examples as pluto_examples
 from pluto.data import benchmark as bm
 from pluto.data.bundles import test as tb
 from pluto.trading_calendars import calendar_utils as cu
-from pluto.setup import directory_setup as dsp
+from pluto.setup import layout
 from pluto.test_utils import test_utils
 
 from tests.test_pluto_examples import _run, ZIPLINE_ONLY
@@ -87,9 +85,9 @@ class ZiplinePlutoFixture(unittest.TestCase):
     def setUpClass(cls):
         cls._exit_stack = stack = ctx.ExitStack()
 
-        root_dir = tdr.TempDirectory(dsp.create_directory(tempfile.mkdtemp(prefix='pluto_tmp_')))
+        cls._pluto_tempdir = root_dir = layout.create(
+            stack.enter_context(tempfile.TemporaryDirectory(prefix='pluto_tmp_')))
         stack.enter_context(tb.TestBundle(root_dir)).ingest()
-        cls._pluto_tempdir = stack.enter_context(root_dir)
 
         cls._zpl_tempdir = dir_ = stack.enter_context(core.tmp_dir())
         with tarfile.open(core.test_resource_path('example_data.tar.gz')) as tar:

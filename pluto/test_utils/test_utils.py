@@ -2,7 +2,7 @@ from numpy import testing
 import numpy as np
 
 from pluto import backtest
-from pluto.setup import directory_setup
+from pluto.setup import layout
 
 from pluto.control.loop import simulation_loop
 from pluto.control.controller import behavior as bv
@@ -130,12 +130,12 @@ class TestClient(object):
         """
         Parameters
         ----------
-        directory: directory.directory.Directory
+        directory: pathlib.Path, Pluto's root directory (`pluto.setup.layout`)
         """
         self._controllable = controllable
         self._directory = directory
 
     def add_strategy(self, stp, name, source_path):
         # the controllable reads the script from <root>/strategies/<name>.py
-        directory_setup.add_strategy_script(self._directory, name, source_path)
+        layout.add_strategy_script(self._directory, name, source_path)
         return backtest.start_strategy(self._controllable, stp, name)

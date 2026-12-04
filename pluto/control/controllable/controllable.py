@@ -322,7 +322,7 @@ class Controllable(ABC):
         ----------
         broker: pluto.finance.broker.broker_stub.BrokerStub
         process_id: str
-        directory: directory.utils.DirectoryInterface
+        directory: pathlib.Path, Pluto's root directory (`pluto.setup.layout`)
         strategy_setup: pluto.strategies.setup.StrategySetup
         broker_setup: pluto.broker.broker_setup.BrokerSetup
         run_setup
