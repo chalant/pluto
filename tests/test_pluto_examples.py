@@ -9,8 +9,6 @@ from parameterized import parameterized
 
 import pandas as pd
 
-from directory import utils as tdr
-
 from zipline.testing import core
 from zipline.data import data_portal
 from zipline.utils import cache
@@ -40,7 +38,7 @@ from pluto.data.universes import core as uni_core
 from pluto.trading_calendars import calendar_utils as cu
 
 from pluto.setup import run_setup
-from pluto.setup import directory_setup as dsp
+from pluto.setup import layout
 from pluto.setup import engine_setup
 
 # the stored expected results are the set generated on this stack by zipline's own
@@ -304,15 +302,11 @@ class PlutoExamplesTests(unittest.TestCase):
         # fresh directories each run: a fixed path (~/pluto_tmp) kept the
         # strategy store of an interrupted run and the next run failed with
         # FileExistsError: Strategy of name ... already exists
-        root_dir = tdr.TempDirectory(dsp.create_directory(tempfile.mkdtemp(prefix='pluto_tmp_')))
-
-        # ingest test bundle
-        test_bundle = stack.enter_context(tb.TestBundle(root_dir))
+        cls._pluto_tempdir = root_dir = layout.create(
+            stack.enter_context(tempfile.TemporaryDirectory(prefix='pluto_tmp_')))
 
         # ingest the test bundle
-        test_bundle.ingest()
-
-        cls._pluto_tempdir = stack.enter_context(root_dir)
+        stack.enter_context(tb.TestBundle(root_dir)).ingest()
 
         # bundles.register('test', lambda *args: None)
 

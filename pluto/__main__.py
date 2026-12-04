@@ -12,7 +12,7 @@ import pandas as pd
 
 from pluto import backtest
 from pluto.bus import BusError
-from pluto.setup import directory_setup
+from pluto.setup import layout
 
 DEFAULT_ROOT = '~/.pluto'
 DEFAULT_NATS_URL = os.environ.get('PLUTO_NATS_URL', 'nats://127.0.0.1:4222')
@@ -23,7 +23,7 @@ root_option = click.option(
 
 
 def _open_root(path):
-    return backtest.open_root(os.path.expanduser(path))
+    return layout.create(os.path.expanduser(path))
 
 
 def _utc_date(ctx, param, value):
@@ -49,7 +49,7 @@ def ingest(universe, root):
     """Ingest the data of UNIVERSE (test: Zipline's example data, 9 US equities, daily bars, 2004 to 2014)."""
     root_dir = _open_root(root)
     backtest.ingest(root_dir, universe)
-    click.echo('ingested {} into {}'.format(universe, root_dir.get_directory('data').path))
+    click.echo('ingested {} into {}'.format(universe, layout.data(root_dir)))
 
 
 def _bus(kind, nats_url):
@@ -138,7 +138,7 @@ def run(strategy_file, start, end, capital_base, data_frequency, profile, output
     stored = '{}-{}'.format(name, hashlib.sha256(source.encode()).hexdigest()[:12])
 
     with _interruptible() as stop:
-        directory_setup.add_strategy_script(root_dir, stored, strategy_file)
+        layout.add_strategy_script(root_dir, stored, strategy_file)
         bus = _bus(bus_kind, nats_url)
         completed = False
         close_error = None

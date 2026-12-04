@@ -9,8 +9,6 @@ waits for the metrics consumer to fold the book's last event and returns the dai
 Costs are not the strategy's: a run takes them from a named profile (`PROFILES`; the vault's "Environment Profile", a
 proposal). Supported today: daily bars, the `test` universe (Zipline's example data), one strategy per run.
 """
-import os
-
 import pandas as pd
 
 from zipline.assets.assets import Equity, Future
@@ -29,7 +27,7 @@ from pluto.finance.blotter import simulation_blotter
 from pluto.finance.broker import broker_setup as bks
 from pluto.finance.markets import market_simulation
 from pluto.finance.metrics import consumer, performance
-from pluto.setup import directory_setup, engine_setup, run_setup
+from pluto.setup import engine_setup, layout, run_setup
 from pluto.sources import benchmark_source
 from pluto.trading_calendars import calendar_utils as cu
 
@@ -103,11 +101,6 @@ def new_setup(start, end, capital_base, *, profile='zipline-default', universe='
     return stp
 
 
-def open_root(path):
-    """Pluto's directory at ``path`` (created if missing): strategy scripts and ingested data."""
-    return directory_setup.create_directory(path)
-
-
 def ingest(root, universe='test'):
     """Ingest the bundle of ``universe`` under ``root``."""
     if universe not in UNIVERSES:
@@ -117,8 +110,8 @@ def ingest(root, universe='test'):
 
 
 def ingested(root, universe='test'):
-    path = os.path.join(root.get_directory('data').path, universe)
-    return os.path.isdir(path) and bool(os.listdir(path))
+    data_dir = layout.data(root, universe)
+    return data_dir.is_dir() and any(data_dir.iterdir())
 
 
 def start_strategy(runtime, stp, name):
@@ -177,7 +170,7 @@ def _data_range(uni):
 
 
 def run(root, name, stp, bus=None, stop=None):
-    """Backtest the strategy ``name`` (stored in ``root`` with `directory_setup.add_strategy_script`) with the setup
+    """Backtest the strategy ``name`` (stored in ``root`` with `layout.add_strategy_script`) with the setup
     ``stp`` (`new_setup`) on ``bus`` (an `InMemoryBus` by default); returns the daily performance frame."""
     uni = uni_core.get_universe(stp.trading_universe, root, caching.InMemoryCache(), stp.environ)
     first, last = _data_range(uni)

@@ -4,8 +4,6 @@ from google import protobuf
 
 from protos import structs_pb2
 
-from pluto.setup import directory_setup
-
 import structs
 
 from zipline.assets import Equity, Future

@@ -1,9 +1,4 @@
-import os.path
 import tarfile
-
-from os import path
-
-from collections import defaultdict
 
 import pandas as pd
 
@@ -18,25 +13,17 @@ from zipline.data.bcolz_daily_bars import BcolzDailyBarReader
 from zipline.testing import test_resource_path
 
 from pluto.data.bundles.core import AbstractBundleIngester, AbstractBundleLoader
+from pluto.setup import layout
 
 
 class TestBundle(AbstractBundleIngester):
-    def __init__(self, root_dir, environ=None):
+    def __init__(self, root_dir):
         super(TestBundle, self).__init__('test', root_dir)
-
-        self._environ = environ if environ else {}
-
-        self._environ.setdefault(
-            'ZIPLINE_ROOT',
-            path.join(
-                root_dir.path,
-                'example_data/root'))
-
         core.register('test', lambda *args: None)
 
-    def _ingest(self, root_dir, *args, **kwargs):
+    def _ingest(self, data_dir, *args, **kwargs):
         with tarfile.open(test_resource_path('example_data.tar.gz')) as tar:
-            tar.extractall(root_dir.path, filter='data')
+            tar.extractall(data_dir, filter='data')
 
     def __enter__(self):
         return self
@@ -46,18 +33,9 @@ class TestBundle(AbstractBundleIngester):
 
 
 class TestBundleLoader(AbstractBundleLoader):
-    def __init__(self, dir_interface, environ=None):
+    def __init__(self, root_dir, environ=None):
         self._environ = environ if environ else {}
-
-        # add_directory also finds a directory ingested by another process (get_directory knows only this process's)
-        root_dir = dir_interface.get_directory('data').add_directory('test')
-
-        self._environ.setdefault(
-            'ZIPLINE_ROOT',
-            path.join(
-                root_dir.path,
-                'example_data/root'))
-
+        self._environ.setdefault('ZIPLINE_ROOT', str(layout.data(root_dir, 'test') / 'example_data' / 'root'))
         core.register('test', lambda *args: None)
 
     def _load(self):

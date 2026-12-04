@@ -26,7 +26,7 @@ from pluto.data.universes import core as uni_core
 from pluto.finance.blotter import simulation_blotter
 from pluto.finance.markets import market_simulation
 from pluto.finance.metrics import consumer as metrics_consumer, performance
-from pluto.setup import directory_setup
+from pluto.setup import layout
 from pluto.sources import benchmark_source as source
 from pluto.test_utils import test_utils
 from pluto.trading_calendars import calendar_utils as cu
@@ -66,7 +66,7 @@ class _Run(object):
         self._benchmark = source.SimulationBenchmarkSource(calendar, calendar.sessions, uni.benchmark, 150)
         self._alias = alias
 
-        directory_setup.add_strategy_script(tempdir, alias, path_)
+        layout.add_strategy_script(tempdir, alias, path_)
         self.runtime = in_memory.InMemoryControllableStub(tempdir, 'backtesting', bus, running_behavior.Blocking())
         initializer = processes.ProcessInitializer(self.runtime)
         stp.fractional = initializer.initialize(stp, alias).fractional

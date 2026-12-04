@@ -30,7 +30,7 @@ from zipline.utils import cache
 from pluto import backtest, examples
 from pluto.__main__ import main
 from pluto.bus import BusError, InMemoryBus
-from pluto.setup import directory_setup
+from pluto.setup import layout
 from pluto.test_utils import test_utils
 
 from tests import nats_support
@@ -214,8 +214,8 @@ class RunCommandTests(_Command, unittest.TestCase):
 
     def test_a_run_whose_stop_is_set_stops_at_the_next_tick(self):
         """The stop event the handlers set ends a run even where the interrupt itself was lost."""
-        root = backtest.open_root(self.root)
-        directory_setup.add_strategy_script(root, 'stopped', examples.EXAMPLE_MODULES['buy_and_hold'][1])
+        root = layout.create(self.root)
+        layout.add_strategy_script(root, 'stopped', examples.EXAMPLE_MODULES['buy_and_hold'][1])
         stp = backtest.new_setup(pd.Timestamp('2008-01-01', tz='UTC'), pd.Timestamp('2008-12-31', tz='UTC'), 1e7)
         stop = threading.Event()
         stop.set()

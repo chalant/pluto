@@ -1,5 +1,3 @@
-import yaml
-
 from zipline.finance import commission
 from zipline.finance import slippage
 
@@ -49,35 +47,3 @@ class RunSetup(object):
         self.clear_perf = False
         self.remote_cache = False
         self.environ = None
-
-
-def load_run_setup(dir_, session_id):
-    """
-
-    Parameters
-    ----------
-    dir_: directory.directory.Directory
-
-    Returns
-    -------
-
-    """
-    # todo: load setup
-
-    setup_dir = dir_.get_directory('setup')
-
-    with open(setup_dir.get_file("setup", "yaml").path) as f:
-        stp = yaml.load(f, Loader=yaml.FullLoader)
-
-    with open(setup_dir.get_file("commission_models", "yaml").path) as f:
-        # todo: load and create commission models
-        cm = yaml.load(f, Loader=yaml.FullLoader)
-
-    run_setup = RunSetup(session_id)
-
-    return run_setup
-
-
-
-
-

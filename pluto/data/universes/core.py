@@ -1,5 +1,5 @@
 import abc
-
+from pathlib import Path
 
 from zipline.data import bundles
 
@@ -294,7 +294,7 @@ def with_cache(cache):
         def wrapper(name, root_dir, *args, **kwargs):
             # one universe per (name, root directory): a universe keeps the
             # readers and environ of the directory it was loaded from.
-            key = (name, getattr(root_dir, 'path', root_dir))
+            key = (name, Path(root_dir))
             if key not in cache:
                 uni = fn(name, root_dir, *args, **kwargs)
                 cache[key] = uni
@@ -313,7 +313,7 @@ def get_universe(name, root_dir, data_cache, environ=None, calendar_cache=True) 
     Parameters
     ----------
     name: str
-    root_dir: directory.utils.DirectoryInterface
+    root_dir: pathlib.Path, Pluto's root directory (`pluto.setup.layout`)
     cache: data_cache
 
     Returns

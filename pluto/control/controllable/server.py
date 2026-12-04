@@ -11,8 +11,6 @@ import click
 
 from google.protobuf import empty_pb2 as emp
 
-from directory import utils as du
-
 from pluto.interface.utils import service_access
 
 from pluto.coms.utils import conversions
@@ -31,7 +29,7 @@ from pluto.server import server
 from pluto.strategies import setup as stg_stp
 
 from pluto.setup import engine_setup as m_stp
-from pluto.setup import directory_setup as drs
+from pluto.setup import layout
 from pluto.finance.broker import broker_setup as bks
 
 from protos import broker_pb2
@@ -107,7 +105,7 @@ class ControllableService(cbl_rpc.ControllableServicer):
 
         Parameters
         ----------
-        directory: directory.utils.DirectoryInterface
+        directory: pathlib.Path, Pluto's root directory (`pluto.setup.layout`)
         controllable_factory
         mode:
         rb:
@@ -136,8 +134,7 @@ class ControllableService(cbl_rpc.ControllableServicer):
         self._store_state = False
         self._state_storage = st.NoStateStorage()
 
-        self._strategies_dir = stg_dir = directory.get_directory('strategies')
-        self._states_dir = stg_dir.get_directory('states')
+        self._strategies_dir = layout.strategies(directory)
 
         self._thread_pool = futures.ThreadPoolExecutor(5)
 
@@ -220,7 +217,7 @@ class ControllableService(cbl_rpc.ControllableServicer):
         if controllable:
             self._controllable = controllable
 
-            with open(self._strategies_dir.get_file(id_, 'py').path, 'r') as f:
+            with open(self._strategies_dir / '{}.py'.format(id_), 'r') as f:
                 controllable.initialize(
                     strategy_setup,
                     f.read(),
@@ -264,7 +261,7 @@ class ControllableService(cbl_rpc.ControllableServicer):
 
         # todo: store this as human readable file instead of binary...
         # activate state storage if we're in live mode
-        state_path = self._strategies_dir.add_file(id_, 'bin').path
+        state_path = self._strategies_dir / '{}.bin'.format(id_)
 
         if self._recover:
             self._start_recovery(id_, state_path)
@@ -326,7 +323,7 @@ class ControllableService(cbl_rpc.ControllableServicer):
         self._controllable = controllable = \
             self._cbl_fty.get_controllable(state.mode)
 
-        with open('strategy', self._states_dir) as f:
+        with open(self._strategies_dir / '{}.py'.format(process_id)) as f:
             strategy = f.read()
 
         controllable.restore_state(state, strategy)
@@ -515,7 +512,7 @@ def start(
     channel = grpc.insecure_channel(framework_url)
 
     controllable_service = ControllableService(
-        du.DirectoryInterface(drs.create_directory(root_dir)),
+        layout.create(root_dir),
         factory.RemoteControllableFactory(channel),
         mode,
         running_behavior.NonBlocking()
