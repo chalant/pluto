@@ -2,6 +2,7 @@
 
 import zlib
 from collections import deque
+from collections.abc import Iterable
 from heapq import heappop, heappush
 from typing import Any
 
@@ -12,6 +13,7 @@ from pluto.bus.api import (
     Delivery,
     Envelope,
     Handler,
+    LogEntry,
     NotIdle,
     Position,
     PositionTooOld,
@@ -21,6 +23,7 @@ from pluto.bus.api import (
     Start,
     Subscription,
     exact_topic,
+    topic_matches,
     topic_tokens,
 )
 
@@ -31,13 +34,6 @@ def _is_int(value: object) -> bool:
 
 def _is_str(value: object) -> bool:
     return value.__class__ is str
-
-
-def _matches(pattern: tuple[str, ...], topic: tuple[str, ...]) -> bool:
-    if pattern[-1] == ">":
-        head = pattern[:-1]
-        return len(topic) > len(head) and all(p in ("*", t) for p, t in zip(head, topic))
-    return len(pattern) == len(topic) and all(p in ("*", t) for p, t in zip(pattern, topic))
 
 
 def _check_fields(logical_ts: object, phase: object, seq: object, key: object, producer_id: object) -> None:
@@ -229,7 +225,7 @@ class InMemoryBus:
 
     def _build_route(self, topic: str) -> tuple[_Consumer, ...]:
         tokens = tuple(topic.split("."))
-        consumers = self._routes[topic] = tuple(c for c in self._consumers if _matches(c.tokens, tokens))
+        consumers = self._routes[topic] = tuple(c for c in self._consumers if topic_matches(c.tokens, tokens))
         return consumers
 
     def _enqueue(self, consumer: _Consumer, offset: int, envelope: Envelope) -> None:
@@ -324,7 +320,7 @@ class InMemoryBus:
         if start is Start.EARLIEST:
             sources = []
             for topic in self._logs:
-                if _matches(tokens, tuple(topic.split("."))):
+                if topic_matches(tokens, tuple(topic.split("."))):
                     if self._base.get(topic, 0) > 0:
                         raise PositionTooOld(
                             f"{topic!r} was trimmed: Start.EARLIEST would replay less than the whole log, "
@@ -393,6 +389,42 @@ class InMemoryBus:
         if limit > base:
             self._drop_front(topic, limit - base)
         return self.oldest(topic)
+
+    def _log_position(self, topic: str, offset: int) -> Position:
+        return Position(topic, offset)
+
+    def read_log(
+        self,
+        patterns: Iterable[str] | None = None,
+        *,
+        producer_ids: Iterable[str] | None = None,
+    ) -> tuple[LogEntry, ...]:
+        """All logged entries since the start of the run. Always checks every logged topic for trimming
+        (`PositionTooOld`); when `patterns` and/or `producer_ids` are given, returns entries matching either."""
+        self._check_open()
+        parsed = None if patterns is None else tuple(topic_tokens(pattern) for pattern in patterns)
+        producers = None if producer_ids is None else frozenset(producer_ids)
+        for topic in self._logs:
+            if self._base.get(topic, 0) > 0:
+                raise PositionTooOld(
+                    f"{topic!r} was trimmed: replay from the start of the run is not possible",
+                    None,
+                    self.oldest(topic),
+                )
+        entries: list[LogEntry] = []
+        for topic, log in self._logs.items():
+            topic_ok = parsed is None and producers is None
+            if not topic_ok and parsed is not None:
+                tokens = tuple(topic.split("."))
+                topic_ok = any(topic_matches(pattern, tokens) for pattern in parsed)
+            if topic_ok:
+                for offset, envelope in enumerate(log):
+                    entries.append(LogEntry(topic, offset, self._log_position(topic, offset), envelope))
+            elif producers:
+                for offset, envelope in enumerate(log):
+                    if envelope.producer_id in producers:
+                        entries.append(LogEntry(topic, offset, self._log_position(topic, offset), envelope))
+        return tuple(entries)
 
     def _cancel(self, subscription: _Subscription) -> None:
         if subscription.cancelled:

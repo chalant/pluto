@@ -38,7 +38,7 @@ class StrategyManager(object):
         self._service.subscribe(self._on_book_event)
 
         # what the strategies' runtimes send back
-        self._bus.subscribe(phases.ORDERS_TOPIC, self._on_orders)
+        self._orders_subscription = self._bus.subscribe(phases.ORDERS_TOPIC, self._on_orders)
 
         self._global_ts = None
         # the last tick that was closed (submitted): batches for it or before are late
@@ -61,6 +61,11 @@ class StrategyManager(object):
 
         # the broker side answers the phases on the bus of the run
         self._participant = participants.BrokerParticipant(self._bus, self)
+
+    def close(self) -> None:
+        """Cancel the broker side's bus subscriptions (idempotent)."""
+        self._orders_subscription.cancel()
+        self._participant.close()
 
     @property
     def bus(self) -> Bus:

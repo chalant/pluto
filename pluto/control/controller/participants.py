@@ -52,11 +52,18 @@ class BrokerParticipant(object):
 
         broker.subscribe(self._publish_write)
 
-        bus.subscribe(phases.BOOK.topic, self._on_book)
-        bus.subscribe(phases.ACCOUNT.topic, self._on_account)
-        bus.subscribe(phases.SUBMIT.topic, self._on_submit)
-        # rank 1: after the manager's own subscription took the batch
-        bus.subscribe(phases.ORDERS_TOPIC, self._on_orders_arrived, rank=1)
+        self._subscriptions = (
+            bus.subscribe(phases.BOOK.topic, self._on_book),
+            bus.subscribe(phases.ACCOUNT.topic, self._on_account),
+            bus.subscribe(phases.SUBMIT.topic, self._on_submit),
+            # rank 1: after the manager's own subscription took the batch
+            bus.subscribe(phases.ORDERS_TOPIC, self._on_orders_arrived, rank=1),
+        )
+
+    def close(self) -> None:
+        """Cancel this participant's bus subscriptions (idempotent)."""
+        for subscription in self._subscriptions:
+            subscription.cancel()
 
     def _publish_write(self, stream_event: events.StreamEvent) -> None:
         """A write of the book, as the broker service makes it: published on ``book.stream`` with the phase of the event

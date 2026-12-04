@@ -112,6 +112,17 @@ def _order(asset, *, with_optionals=False, amount=None, filled=None, id_suffix=N
         order.broker_order_id = 42
     return order
 
+class _ComponentSubscription(object):
+    __slots__ = ('_facade', 'id')
+
+    def __init__(self, facade, sub_id):
+        self._facade = facade
+        self.id = sub_id
+
+    def cancel(self) -> None:
+        self._facade._cancel(self.id)
+
+
 class _ComponentBus(object):
     """Per-component facade over a ``Bus`` exposing only the public ``Bus`` interface.
 
@@ -122,6 +133,7 @@ class _ComponentBus(object):
 
     def __init__(self, inner: Bus):
         self._inner = inner
+        self._subscriptions = {}
 
     @property
     def networked(self) -> bool:
@@ -131,7 +143,14 @@ class _ComponentBus(object):
         return self._inner.publish(topic, payload, **kwargs)
 
     def subscribe(self, topic_or_pattern, handler, *, group=None, start=None, rank=0):
-        return self._inner.subscribe(topic_or_pattern, handler, group=group, start=start, rank=rank)
+        sub = self._inner.subscribe(topic_or_pattern, handler, group=group, start=start, rank=rank)
+        self._subscriptions[sub.id] = sub
+        return _ComponentSubscription(self, sub.id)
+
+    def _cancel(self, sub_id) -> None:
+        sub = self._subscriptions.pop(sub_id, None)
+        if sub is not None:
+            sub.cancel()
 
     def ack(self, delivery) -> None:
         self._inner.ack(delivery)
@@ -156,6 +175,9 @@ class _ComponentBus(object):
 
     def trim(self, position):
         return self._inner.trim(position)
+
+    def read_log(self, patterns=None, *, producer_ids=None):
+        return self._inner.read_log(patterns, producer_ids=producer_ids)
 
     def dead_letters(self):
         return self._inner.dead_letters()

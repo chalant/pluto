@@ -1,11 +1,11 @@
 """`SerializingBus`: round-trips every payload through bytes (ET4), so the contract suite can run with it on."""
 
 import json
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import replace
 from typing import Any, Protocol
 
-from pluto.bus.api import Bus, DeadLetter, Delivery, Envelope, Handler, Position, Receipt, Start, Subscription
+from pluto.bus.api import Bus, DeadLetter, Delivery, Envelope, Handler, LogEntry, Position, Receipt, Start, Subscription
 
 
 class Codec(Protocol):
@@ -53,6 +53,17 @@ class ProtobufCodec:
         return message_type.FromString(data)
 
 
+class _SerializingSubscription:
+    __slots__ = ("_bus", "id")
+
+    def __init__(self, bus: "SerializingBus", id: int) -> None:
+        self._bus = bus
+        self.id = id
+
+    def cancel(self) -> None:
+        self._bus._cancel(self.id)
+
+
 class SerializingBus:
     """Wraps a bus: the inner bus only ever carries bytes, each subscription decodes its own copy.
 
@@ -64,6 +75,7 @@ class SerializingBus:
     def __init__(self, inner: Bus, codec: Codec) -> None:
         self._inner = inner
         self._codec = codec
+        self._subscriptions: dict[int, Subscription] = {}
 
     def publish(
         self,
@@ -108,7 +120,14 @@ class SerializingBus:
         def decoding(delivery: Delivery) -> None:
             handler(self._decoded(delivery))
 
-        return self._inner.subscribe(topic_or_pattern, decoding, group=group, start=start, rank=rank)
+        sub = self._inner.subscribe(topic_or_pattern, decoding, group=group, start=start, rank=rank)
+        self._subscriptions[sub.id] = sub
+        return _SerializingSubscription(self, sub.id)
+
+    def _cancel(self, sub_id: int) -> None:
+        sub = self._subscriptions.pop(sub_id, None)
+        if sub is not None:
+            sub.cancel()
 
     def ack(self, delivery: Delivery) -> None:
         self._inner.ack(delivery)
@@ -138,6 +157,17 @@ class SerializingBus:
     def trim(self, position: Position) -> Position:
         return self._inner.trim(position)
 
+    def read_log(
+        self,
+        patterns: Iterable[str] | None = None,
+        *,
+        producer_ids: Iterable[str] | None = None,
+    ) -> tuple[LogEntry, ...]:
+        return tuple(
+            LogEntry(entry.topic, entry.offset, entry.position, self._decoded_envelope(entry.envelope))
+            for entry in self._inner.read_log(patterns, producer_ids=producer_ids)
+        )
+
     def dead_letters(self) -> tuple[DeadLetter, ...]:
         """Dead letters with decoded payloads; one that cannot be decoded keeps its raw bytes."""
         letters = []
@@ -150,6 +180,7 @@ class SerializingBus:
         return tuple(letters)
 
     def close(self) -> None:
+        self._subscriptions.clear()
         self._inner.close()
 
     def _decoded(self, delivery: Delivery) -> Delivery:

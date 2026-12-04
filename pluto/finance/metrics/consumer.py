@@ -22,7 +22,7 @@ from typing import Protocol
 import pandas as pd
 
 from pluto.broker_service import events, stream, wire
-from pluto.bus import Bus, Delivery
+from pluto.bus import Bus, Delivery, Start
 from pluto.control import phases
 
 from protos import phases_pb2
@@ -68,14 +68,26 @@ class StreamMetrics(object):
 
         self._bus = None
         self._handling = None  # the envelope being handled: the failure is published with its time and step
+        self._subscription = None
 
         self.error = None
         self.error_sequence = None
 
-    def subscribe(self, bus: Bus) -> None:
-        """Reads the stream of the book on ``bus`` (from now on) and says on it if the consumer fails."""
+    def subscribe(self, bus: Bus, *, start: Start = Start.LATEST) -> None:
+        """Reads the stream of the book on ``bus`` and says on it if the consumer fails. ``start=Start.EARLIEST``
+        rebuilds a consumer that lost its memory (a crash) from the whole stream: the fold and the observation points
+        are the same, so the tracker ends with the same results. It needs the stream since the start of the run
+        (``PositionTooOld`` otherwise: a retention window or stream limits dropped its start), and the replay is bounded
+        by the bus's ``queue_capacity`` (``QueueFull`` beyond it; 100,000 messages by default)."""
+        self.close()
         self._bus = bus
-        bus.subscribe(phases.BOOK_STREAM_TOPIC, self._on_message)
+        self._subscription = bus.subscribe(phases.BOOK_STREAM_TOPIC, self._on_message, start=start)
+
+    def close(self) -> None:
+        """Cancel this consumer's bus subscription (idempotent)."""
+        if self._subscription is not None:
+            self._subscription.cancel()
+            self._subscription = None
 
     def _on_message(self, delivery: Delivery) -> None:
         envelope = delivery.envelope

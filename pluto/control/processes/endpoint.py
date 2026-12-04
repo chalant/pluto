@@ -55,8 +55,15 @@ class RuntimeEndpoint(object):
         # the ids of the events and states handled in this tick: a copy is ignored (see ``phases.Handled``)
         self._handled = phases.Handled()
 
-        bus.subscribe(phases.account_topic(self._id), self._on_account)
-        bus.subscribe(phases.TRADE.topic, self._on_trade)
+        self._subscriptions = (
+            bus.subscribe(phases.account_topic(self._id), self._on_account),
+            bus.subscribe(phases.TRADE.topic, self._on_trade),
+        )
+
+    def close(self) -> None:
+        """Cancel this runtime endpoint's bus subscriptions (idempotent)."""
+        for subscription in self._subscriptions:
+            subscription.cancel()
 
     def send_orders(self, batch: broker_pb2.OrderBatch) -> None:
         """The batch of orders of the runtime for the clock event ``batch.ts``, on ``strategy.orders``. Its id is the
