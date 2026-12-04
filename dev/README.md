@@ -59,8 +59,9 @@ daily performance frame as a pandas pickle, as `zipline run -o` does (`pluto.fin
 Zipline's daily packet plus the cumulative risk metrics). Flags: `--capital-base` (10,000,000 by default, as
 `zipline run`), `--profile`, `--universe`, `--root` (Pluto's directory, `~/.pluto` by default), `--bus memory|nats` and
 `--nats-url` (`--bus nats` runs on a NATS JetStream stream that is deleted at the end, also when the run fails or is
-interrupted with Ctrl-C or SIGTERM). Leverage limits are the script's (`set_max_leverage`), as in Zipline. `python -m pluto`
-is the same command.
+interrupted). Ctrl-C and SIGTERM stop a run at once (`KeyboardInterrupt`, "Aborted!"), or at the next tick if Python lost
+the interrupt; a signal the process was started with ignored stays ignored. Leverage limits are the script's
+(`set_max_leverage`), as in Zipline. `python -m pluto` is the same command.
 
 Costs are not the script's (the owner's rule; the vault's "Environment Profile" is a proposal): `--profile` names them.
 `zipline-default`, the default, has the cost models `zipline run` uses (Zipline's blotter defaults: `PerShare()`,

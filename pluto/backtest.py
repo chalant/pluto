@@ -128,9 +128,11 @@ def start_strategy(runtime, stp, name):
     return initializer.start(stp)
 
 
-def drive(manager, market, loop, controller_behavior, tracker, capital_base):
+def drive(manager, market, loop, controller_behavior, tracker, capital_base, stop=None):
     """Run the clock of ``loop`` to its end with a controller on the bus of ``manager`` (the broker side, given the
-    market), the metrics consumer calling ``tracker``; returns once the consumer has folded the book's last event."""
+    market), the metrics consumer calling ``tracker``; returns once the consumer has folded the book's last event.
+    ``stop`` (a `threading.Event`): when set, the run stops at the next tick with `KeyboardInterrupt` (an interrupt
+    can be lost where Python ignores exceptions, as in a finalizer: the flag is not)."""
     manager.attach_market(market)
 
     metrics = consumer.StreamMetrics(loop.start_dt, capital_base, tracker)
@@ -139,7 +141,8 @@ def drive(manager, market, loop, controller_behavior, tracker, capital_base):
     ctl = controller.Controller(manager.bus, controller_behavior)
     try:
         for _ in loop.start(ctl):
-            pass
+            if stop is not None and stop.is_set():
+                raise KeyboardInterrupt
         metrics.drain(manager.broker.sequence, ctl.phase_timeout)
     finally:
         ctl.close()
@@ -172,7 +175,7 @@ def _data_range(uni):
     return _utc(uni.first_trading_day), min(_utc(uni.last_available_dt), _utc(last_trade))
 
 
-def run(root, name, stp, bus=None):
+def run(root, name, stp, bus=None, stop=None):
     """Backtest the strategy ``name`` (stored in ``root`` with `directory_setup.add_strategy_script`) with the setup
     ``stp`` (`new_setup`) on ``bus`` (an `InMemoryBus` by default); returns the daily performance frame."""
     uni = uni_core.get_universe(stp.trading_universe, root, caching.InMemoryCache(), stp.environ)
@@ -211,7 +214,7 @@ def run(root, name, stp, bus=None):
             calendar.sessions,
             stp.capital,
             calendar)
-        drive(manager, market, loop, behavior, tracker, stp.capital)
+        drive(manager, market, loop, behavior, tracker, stp.capital, stop)
     finally:
         runtime.close()
         manager.close()

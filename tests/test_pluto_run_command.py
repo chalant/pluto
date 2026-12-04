@@ -7,12 +7,14 @@ as a process, Ctrl-C and SIGTERM, the run over NATS JetStream (and its stream de
 script of a name (also two runs at once), dates, and the user errors (a message, an exit code, no traceback).
 """
 import asyncio
+import hashlib
 import os
 import signal
 import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import unittest
 from unittest import mock
@@ -28,6 +30,7 @@ from zipline.utils import cache
 from pluto import backtest, examples
 from pluto.__main__ import main
 from pluto.bus import BusError, InMemoryBus
+from pluto.setup import directory_setup
 from pluto.test_utils import test_utils
 
 from tests import nats_support
@@ -57,6 +60,12 @@ DOES_NOTHING = textwrap.dedent('''\
     def handle_data(context, data):
         pass
     ''')
+
+
+def _default_signals():
+    """In a child: Ctrl-C and SIGTERM as a terminal gives them, whatever the test process was started with."""
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
 
 
 def _day(ts):
@@ -109,13 +118,21 @@ class _Command(object):
     def start_process(self, script, start, end, *args):
         return subprocess.Popen(
             [sys.executable, '-m', 'pluto', 'run', script, '-s', start, '-e', end, '--root', self.root, *args],
-            cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, preexec_fn=_default_signals)
 
     def interrupt(self, signum, *args, while_running=None):
-        """Starts the longest run of the universe, signals it after a few seconds (calling ``while_running`` first)."""
-        script = examples.EXAMPLE_MODULES['buy_and_hold'][1]
+        """Starts the longest run of the universe and signals it once it is under way (its script stored, which happens
+        after the handlers are set; ``while_running`` is called first); the run must stop with click's "Aborted!"."""
+        with open(examples.EXAMPLE_MODULES['buy_and_hold'][1]) as f:
+            source = f.read() + '\n# {}\n'.format(self.id())
+        script = self.write_script('interrupted', 'long_run.py', source)
+        stored = os.path.join(self.root, 'strategies', 'long_run-{}.py'.format(
+            hashlib.sha256(source.encode()).hexdigest()[:12]))
         process = self.start_process(script, '2004-01-02', '2014-12-31', *args)
-        time.sleep(5)
+        deadline = time.monotonic() + 120
+        while not os.path.exists(stored) and process.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.1)
+        time.sleep(1)
         self.assertIsNone(process.poll(), 'the run ended before it was interrupted')
         if while_running is not None:
             while_running()
@@ -190,6 +207,16 @@ class RunCommandTests(_Command, unittest.TestCase):
     @parameterized.expand([('ctrl_c', signal.SIGINT), ('sigterm', signal.SIGTERM)])
     def test_a_run_stops_on(self, _, signum):
         self.interrupt(signum)
+
+    def test_a_run_whose_stop_is_set_stops_at_the_next_tick(self):
+        """The stop event the handlers set ends a run even where the interrupt itself was lost."""
+        root = backtest.open_root(self.root)
+        directory_setup.add_strategy_script(root, 'stopped', examples.EXAMPLE_MODULES['buy_and_hold'][1])
+        stp = backtest.new_setup(pd.Timestamp('2008-01-01', tz='UTC'), pd.Timestamp('2008-12-31', tz='UTC'), 1e7)
+        stop = threading.Event()
+        stop.set()
+        with self.assertRaises(KeyboardInterrupt):
+            backtest.run(root, 'stopped', stp, stop=stop)
 
     def test_dates_are_days(self):
         """A time of day and a time zone are dropped: the run ends on the day written."""

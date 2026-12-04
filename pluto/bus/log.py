@@ -327,6 +327,9 @@ class LogBus(InMemoryBus):
             self._read(complete=False)  # the receipts get their positions; what was sent is checked to have been taken
         except BusError as error:
             failure = error
+        except Exception as error:  # e.g. a publish interrupted between the append and its receipt: still close the log
+            failure = BusError('the end of the log could not be read: {}: {}'.format(type(error).__name__, error))
+            failure.__cause__ = error
         super().close()
         self._tokens.clear()
         self._floors.clear()

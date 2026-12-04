@@ -1,8 +1,10 @@
 """The `pluto` command (dev/README.md, "Running a strategy"): `pluto ingest` fetches a universe's data, `pluto run`
 backtests a strategy script on it and writes its daily performance."""
+import contextlib
 import hashlib
 import os
 import signal
+import threading
 import time
 
 import click
@@ -63,6 +65,30 @@ def _bus(kind, nats_url):
         raise click.ClickException('cannot use NATS JetStream at {}: {}'.format(nats_url, error))
 
 
+@contextlib.contextmanager
+def _interruptible():
+    """Ctrl-C and SIGTERM (a supervisor, `timeout`) stop the run, so that the bus of the run is closed (a NATS stream
+    deleted): the handler raises `KeyboardInterrupt` and sets the event it yields, which the run checks at each tick.
+    Only the main thread can set handlers; the previous ones are restored."""
+    stop = threading.Event()
+    if threading.current_thread() is not threading.main_thread():
+        yield stop
+        return
+
+    def interrupt(signum, frame):
+        stop.set()
+        raise KeyboardInterrupt
+
+    # a signal the process was started with ignored (a background job of a shell) stays ignored, as Python does for SIGINT
+    previous = {signum: signal.signal(signum, interrupt) for signum in (signal.SIGINT, signal.SIGTERM)
+                if signal.getsignal(signum) is not signal.SIG_IGN}
+    try:
+        yield stop
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+
+
 @main.command()
 @click.argument('strategy_file', type=click.Path(exists=True, dir_okay=False))
 @click.option('-s', '--start', required=True, callback=_utc_date, help='First day of the backtest (YYYY-MM-DD).')
@@ -84,8 +110,6 @@ def _bus(kind, nats_url):
 def run(strategy_file, start, end, capital_base, data_frequency, profile, output, universe, root, bus_kind, nats_url):
     """Backtest STRATEGY_FILE, a strategy script, from START to END through Pluto's controller, broker service and
     runtime, and print a summary of its results."""
-    # SIGTERM (a supervisor, `timeout`) stops a run as Ctrl-C does, so the bus of the run is closed (a NATS stream deleted)
-    signal.signal(signal.SIGTERM, signal.default_int_handler)
     with open(strategy_file) as f:
         source = f.read()
     try:
@@ -110,24 +134,31 @@ def run(strategy_file, start, end, capital_base, data_frequency, profile, output
     # stored under its name and its content: concurrent runs of two scripts with the same file name each run their own
     name = os.path.splitext(os.path.basename(strategy_file))[0]
     stored = '{}-{}'.format(name, hashlib.sha256(source.encode()).hexdigest()[:12])
-    directory_setup.add_strategy_script(root_dir, stored, strategy_file)
 
-    bus = _bus(bus_kind, nats_url)
-    close_error = None
-    started = time.perf_counter()
-    try:
-        frame = backtest.run(root_dir, stored, stp, bus=bus)
-    except backtest.SetupError as error:
-        raise click.ClickException(str(error))
-    except BusError as error:
-        raise click.ClickException('the bus of the run failed: {}'.format(error))
-    finally:
-        if bus is not None:
-            try:
-                bus.close()
-            except BusError as error:  # the results are complete: written below, then reported
-                close_error = error
-    elapsed = time.perf_counter() - started
+    with _interruptible() as stop:
+        directory_setup.add_strategy_script(root_dir, stored, strategy_file)
+        bus = _bus(bus_kind, nats_url)
+        completed = False
+        close_error = None
+        started = time.perf_counter()
+        try:
+            frame = backtest.run(root_dir, stored, stp, bus=bus, stop=stop)
+            completed = True
+        except backtest.SetupError as error:
+            raise click.ClickException(str(error))
+        except BusError as error:
+            raise click.ClickException('the bus of the run failed: {}'.format(error))
+        finally:
+            if bus is not None:
+                try:
+                    bus.close()
+                except BusError as error:
+                    if completed:  # the results are complete: written below, then reported
+                        close_error = error
+                    else:
+                        click.echo('the NATS JetStream stream of the run may remain on the server: {}'.format(error),
+                                   err=True)
+        elapsed = time.perf_counter() - started
 
     if output is not None:
         frame.to_pickle(output)
