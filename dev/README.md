@@ -60,7 +60,8 @@ Zipline's daily packet plus the cumulative risk metrics). Flags: `--capital-base
 `zipline run`), `--profile`, `--universe`, `--root` (Pluto's directory, `~/.pluto` by default), `--bus memory|nats` and
 `--nats-url` (`--bus nats` runs on a NATS JetStream stream that is deleted at the end, also when the run fails or is
 interrupted). Ctrl-C and SIGTERM stop a run at once (`KeyboardInterrupt`, "Aborted!"), or at the next tick if Python lost
-the interrupt; a signal the process was started with ignored stays ignored. Leverage limits are the script's
+the interrupt; a second one while the run stops is ignored, so that the stream is still deleted; a signal the process was
+started with ignored stays ignored. Leverage limits are the script's
 (`set_max_leverage`), as in Zipline. `python -m pluto` is the same command.
 
 Costs are not the script's (the owner's rule; the vault's "Environment Profile" is a proposal): `--profile` names them.
@@ -74,8 +75,9 @@ Supported today: daily bars only (minute mode is not checked against Zipline and
 (9 US equities, from 2004-01-02 to 2014-12-31, the last day an asset of it trades; a run outside it is refused), one
 strategy per run, in one process. A user error (a missing file, a syntax error in the script, a universe not ingested,
 dates out of order or outside the data, an output directory that does not exist, a NATS failure) prints a message and
-exits with a non-zero code; an error raised by the strategy's own code keeps its traceback. If the run completes but its
-NATS stream cannot be deleted, the results are still printed and written, then the command fails.
+exits with a non-zero code; an error raised by the strategy's own code keeps its traceback. If the run completes but
+closing its bus reports an error (its NATS stream may remain), the results are still printed and written, then the
+command fails.
 
 The script is stored as `<root>/strategies/<file name without .py>-<hash of its content>.py`, so runs of different
 scripts with the same file name, also at the same time, each run their own.

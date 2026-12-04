@@ -76,6 +76,8 @@ def _interruptible():
         return
 
     def interrupt(signum, frame):
+        if stop.is_set():
+            return  # stopping already: a second Ctrl-C must not cut short the cleanup (the NATS stream's deletion)
         stop.set()
         raise KeyboardInterrupt
 
@@ -156,8 +158,7 @@ def run(strategy_file, start, end, capital_base, data_frequency, profile, output
                     if completed:  # the results are complete: written below, then reported
                         close_error = error
                     else:
-                        click.echo('the NATS JetStream stream of the run may remain on the server: {}'.format(error),
-                                   err=True)
+                        click.echo('closing the bus of the run reported: {}'.format(error), err=True)
         elapsed = time.perf_counter() - started
 
     if output is not None:
@@ -171,8 +172,7 @@ def run(strategy_file, start, end, capital_base, data_frequency, profile, output
     if output is not None:
         click.echo('daily performance written to {}'.format(output))
     if close_error is not None:
-        raise click.ClickException(
-            'the run is complete, but its NATS JetStream stream could not be deleted: {}'.format(close_error))
+        raise click.ClickException('the run is complete, but closing its bus reported: {}'.format(close_error))
 
 
 if __name__ == '__main__':

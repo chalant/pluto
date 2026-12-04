@@ -120,9 +120,10 @@ class _Command(object):
             [sys.executable, '-m', 'pluto', 'run', script, '-s', start, '-e', end, '--root', self.root, *args],
             cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, preexec_fn=_default_signals)
 
-    def interrupt(self, signum, *args, while_running=None):
+    def interrupt(self, signum, *args, while_running=None, twice=False):
         """Starts the longest run of the universe and signals it once it is under way (its script stored, which happens
-        after the handlers are set; ``while_running`` is called first); the run must stop with click's "Aborted!"."""
+        after the handlers are set; ``while_running`` is called first; ``twice``: the signal again 0.2 s later, as a
+        second Ctrl-C); the run must stop with click's "Aborted!"."""
         with open(examples.EXAMPLE_MODULES['buy_and_hold'][1]) as f:
             source = f.read() + '\n# {}\n'.format(self.id())
         script = self.write_script('interrupted', 'long_run.py', source)
@@ -137,6 +138,9 @@ class _Command(object):
         if while_running is not None:
             while_running()
         process.send_signal(signum)
+        if twice:
+            time.sleep(0.2)
+            process.send_signal(signum)
         _, stderr = process.communicate(timeout=60)
         self.assertNotEqual(process.returncode, 0, stderr)
         self.assertIn('Aborted', stderr)
@@ -291,10 +295,12 @@ class RunCommandOverNatsTests(_Command, unittest.TestCase):
         over_nats = self.run_frame(script, '2008-01-01', '2008-04-01', '--bus', 'nats')
         self.assertEqual(test_utils.frame_errors(in_memory, over_nats), [])
 
-    def test_an_interrupted_run_deletes_its_stream(self):
+    @parameterized.expand([('once', False), ('twice', True)])
+    def test_an_interrupted_run_deletes_its_stream(self, _, twice):
         before = _stream_names()
         during = []
-        self.interrupt(signal.SIGINT, '--bus', 'nats', while_running=lambda: during.extend(_stream_names() - before))
+        self.interrupt(signal.SIGINT, '--bus', 'nats', twice=twice,
+                       while_running=lambda: during.extend(_stream_names() - before))
         self.assertEqual(len(during), 1)  # the run's stream, while it ran
         self.assertEqual(_stream_names() - before, set())
 
