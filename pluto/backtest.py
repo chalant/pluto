@@ -63,7 +63,8 @@ PROFILES = {
 
 def new_setup(start, end, capital_base, *, profile='zipline-default', universe='test', data_frequency='daily'):
     """The setup of a backtest from start to end (`pandas.Timestamp`s, UTC days) with ``capital_base`` and the costs of
-    ``profile`` (a key of `PROFILES`). Leverage limits are the script's (`set_max_leverage`), as in Zipline."""
+    ``profile`` (a key of `PROFILES`). No leverage limit: today a script can set one (`set_max_leverage`); the owner wants
+    it to be the environment's, not the script's (not built)."""
     if universe not in UNIVERSES:
         raise SetupError('unknown universe {!r}: supported {}'.format(universe, ', '.join(UNIVERSES)))
     if data_frequency not in DATA_FREQUENCIES:

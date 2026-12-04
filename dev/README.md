@@ -61,8 +61,9 @@ Zipline's daily packet plus the cumulative risk metrics). Flags: `--capital-base
 `--nats-url` (`--bus nats` runs on a NATS JetStream stream that is deleted at the end, also when the run fails or is
 interrupted). Ctrl-C and SIGTERM stop a run at once (`KeyboardInterrupt`, "Aborted!"), or at the next tick if Python lost
 the interrupt; a second one while the run stops is ignored, so that the stream is still deleted; a signal the process was
-started with ignored stays ignored. Leverage limits are the script's
-(`set_max_leverage`), as in Zipline. `python -m pluto` is the same command.
+started with ignored stays ignored. The run has no leverage limit: today a script can set one (`set_max_leverage`), as
+in Zipline; the owner wants the limit to belong to the run's environment, not to the script (2026-12-04, not built).
+`python -m pluto` is the same command.
 
 Costs are not the script's (the owner's rule; the vault's "Environment Profile" is a proposal): `--profile` names them.
 `zipline-default`, the default, has the cost models `zipline run` uses (Zipline's blotter defaults: `PerShare()`,
