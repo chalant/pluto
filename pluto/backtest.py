@@ -61,10 +61,9 @@ PROFILES = {
 }
 
 
-def new_setup(start, end, capital_base, *, profile='zipline-default', universe='test', data_frequency='daily',
-              max_leverage=None):
-    """The setup of a backtest from start to end (`pandas.Timestamp`s, UTC) with ``capital_base``, the costs of
-    ``profile`` (a key of `PROFILES`) and an optional maximum leverage."""
+def new_setup(start, end, capital_base, *, profile='zipline-default', universe='test', data_frequency='daily'):
+    """The setup of a backtest from start to end (`pandas.Timestamp`s, UTC days) with ``capital_base`` and the costs of
+    ``profile`` (a key of `PROFILES`). Leverage limits are the script's (`set_max_leverage`), as in Zipline."""
     if universe not in UNIVERSES:
         raise SetupError('unknown universe {!r}: supported {}'.format(universe, ', '.join(UNIVERSES)))
     if data_frequency not in DATA_FREQUENCIES:
@@ -81,7 +80,7 @@ def new_setup(start, end, capital_base, *, profile='zipline-default', universe='
     stp.start = start
     stp.end = end
     stp.capital = capital_base
-    stp.leverage = stp.max_leverage = max_leverage
+    stp.max_leverage = None  # sent to the runtime, which does not apply it
     stp.clear_perf = True
     stp.remote_cache = False
     stp.tax_models = {}
@@ -160,12 +159,24 @@ def _data_portal(uni, calendar):
         last_available_minute=calendar.session_last_minute(last_session))
 
 
+def _utc(dt):
+    dt = pd.Timestamp(dt)
+    return dt.tz_localize('UTC') if dt.tzinfo is None else dt.tz_convert('UTC')
+
+
+def _data_range(uni):
+    """From the universe's first trading day to the last day an asset of it trades (the bar files may go further, with
+    nothing trading)."""
+    finder = uni.asset_finder
+    last_trade = max(asset.end_date for asset in finder.retrieve_all(finder.sids))
+    return _utc(uni.first_trading_day), min(_utc(uni.last_available_dt), _utc(last_trade))
+
+
 def run(root, name, stp, bus=None):
     """Backtest the strategy ``name`` (stored in ``root`` with `directory_setup.add_strategy_script`) with the setup
     ``stp`` (`new_setup`) on ``bus`` (an `InMemoryBus` by default); returns the daily performance frame."""
     uni = uni_core.get_universe(stp.trading_universe, root, caching.InMemoryCache(), stp.environ)
-    first, last = (pd.Timestamp(dt).tz_localize('UTC') if pd.Timestamp(dt).tzinfo is None else pd.Timestamp(dt)
-                   for dt in (uni.first_trading_day, uni.last_available_dt))
+    first, last = _data_range(uni)
     if stp.start < first or stp.end > last:
         raise SetupError('the {} universe has data from {} to {}; the run asks for {} to {}'.format(
             stp.trading_universe, first.date(), last.date(), stp.start.date(), stp.end.date()))

@@ -54,11 +54,12 @@ def interruption_handler(signum, frame):
         srv.stop()
 
 
-signal.signal(signal.SIGINT, interruption_handler)
-signal.signal(signal.SIGTERM, termination_handler)
-
-
 def get_server(service):
+    # the handlers stop the servers of this process; installed with the first one, so that importing this module does not
+    # take Ctrl-C and SIGTERM away from a process that runs no server (`pluto run`)
+    if not _SERVERS:
+        signal.signal(signal.SIGINT, interruption_handler)
+        signal.signal(signal.SIGTERM, termination_handler)
     srv = _Server(service)
     _SERVERS.append(srv)
     return srv

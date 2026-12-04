@@ -1,12 +1,15 @@
 """The `pluto` command (dev/README.md, "Running a strategy"): `pluto ingest` fetches a universe's data, `pluto run`
 backtests a strategy script on it and writes its daily performance."""
+import hashlib
 import os
+import signal
 import time
 
 import click
 import pandas as pd
 
 from pluto import backtest
+from pluto.bus import BusError
 from pluto.setup import directory_setup
 
 DEFAULT_ROOT = '~/.pluto'
@@ -22,11 +25,14 @@ def _open_root(path):
 
 
 def _utc_date(ctx, param, value):
+    """The day of ``value`` as a UTC midnight (a time of day or a time zone is dropped, as `zipline run` does)."""
     try:
         ts = pd.Timestamp(value)
     except ValueError:
+        ts = pd.NaT
+    if ts is pd.NaT:
         raise click.BadParameter('{!r} is not a date (YYYY-MM-DD)'.format(value))
-    return ts.tz_localize('UTC') if ts.tzinfo is None else ts.tz_convert('UTC')
+    return pd.Timestamp(ts.date(), tz='UTC')
 
 
 @click.group()
@@ -47,7 +53,7 @@ def ingest(universe, root):
 def _bus(kind, nats_url):
     if kind == 'memory':
         return None  # the run's own InMemoryBus
-    from pluto.bus import BusError, SerializingBus
+    from pluto.bus import SerializingBus
     from pluto.bus.jetstream import JetStreamLog
     from pluto.bus.log import LogBus
     from pluto.control import phases
@@ -67,7 +73,6 @@ def _bus(kind, nats_url):
 @click.option('--profile', type=click.Choice(sorted(backtest.PROFILES)), default='zipline-default', show_default=True,
               help="The run's costs (commission and slippage): zipline-default are `zipline run`'s defaults, "
                    "zipline-examples those of Zipline's example tests.")
-@click.option('--max-leverage', type=float, default=None, help='Maximum leverage of the account (none by default).')
 @click.option('-o', '--output', type=click.Path(dir_okay=False, writable=True), default=None,
               help='Write the daily performance frame to this file (a pandas pickle, as `zipline run -o`).')
 @click.option('--universe', type=click.Choice(backtest.UNIVERSES), default='test', show_default=True,
@@ -76,10 +81,11 @@ def _bus(kind, nats_url):
 @click.option('--bus', 'bus_kind', type=click.Choice(['memory', 'nats']), default='memory', show_default=True,
               help='The bus of the run: in memory, or a NATS JetStream stream (deleted at the end).')
 @click.option('--nats-url', default=DEFAULT_NATS_URL, show_default=True, help='The NATS server of --bus nats.')
-def run(strategy_file, start, end, capital_base, data_frequency, profile, max_leverage, output, universe, root,
-        bus_kind, nats_url):
+def run(strategy_file, start, end, capital_base, data_frequency, profile, output, universe, root, bus_kind, nats_url):
     """Backtest STRATEGY_FILE, a strategy script, from START to END through Pluto's controller, broker service and
     runtime, and print a summary of its results."""
+    # SIGTERM (a supervisor, `timeout`) stops a run as Ctrl-C does, so the bus of the run is closed (a NATS stream deleted)
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
     with open(strategy_file) as f:
         source = f.read()
     try:
@@ -89,27 +95,38 @@ def run(strategy_file, start, end, capital_base, data_frequency, profile, max_le
 
     try:
         stp = backtest.new_setup(start, end, capital_base, profile=profile, universe=universe,
-                                 data_frequency=data_frequency, max_leverage=max_leverage)
+                                 data_frequency=data_frequency)
     except backtest.SetupError as error:
         raise click.ClickException(str(error))
+
+    if output is not None and not os.path.isdir(os.path.dirname(os.path.abspath(output))):
+        raise click.ClickException('the directory of {} does not exist'.format(output))
 
     root_dir = _open_root(root)
     if not backtest.ingested(root_dir, universe):
         raise click.ClickException('the {0} universe is not ingested in {1}: run `pluto ingest {0} --root {1}`'.format(
             universe, root))
 
+    # stored under its name and its content: concurrent runs of two scripts with the same file name each run their own
     name = os.path.splitext(os.path.basename(strategy_file))[0]
-    directory_setup.add_strategy_script(root_dir, name, strategy_file)
+    stored = '{}-{}'.format(name, hashlib.sha256(source.encode()).hexdigest()[:12])
+    directory_setup.add_strategy_script(root_dir, stored, strategy_file)
 
     bus = _bus(bus_kind, nats_url)
+    close_error = None
     started = time.perf_counter()
     try:
-        frame = backtest.run(root_dir, name, stp, bus=bus)
+        frame = backtest.run(root_dir, stored, stp, bus=bus)
     except backtest.SetupError as error:
         raise click.ClickException(str(error))
+    except BusError as error:
+        raise click.ClickException('the bus of the run failed: {}'.format(error))
     finally:
         if bus is not None:
-            bus.close()
+            try:
+                bus.close()
+            except BusError as error:  # the results are complete: written below, then reported
+                close_error = error
     elapsed = time.perf_counter() - started
 
     if output is not None:
@@ -122,6 +139,9 @@ def run(strategy_file, start, end, capital_base, data_frequency, profile, max_le
         last['algorithm_period_return'], last['max_drawdown'], last['sharpe'], last['portfolio_value']))
     if output is not None:
         click.echo('daily performance written to {}'.format(output))
+    if close_error is not None:
+        raise click.ClickException(
+            'the run is complete, but its NATS JetStream stream could not be deleted: {}'.format(close_error))
 
 
 if __name__ == '__main__':

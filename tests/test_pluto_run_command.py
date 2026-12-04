@@ -3,15 +3,19 @@
 Each example run through the command (in-process, with click's runner) writes a daily performance frame equal at rtol=0,
 atol=0 to the stored results of Zipline's own run of it, the ones `tests/test_pluto_examples.py` checks the test harness
 against; the examples' costs are those of Zipline's example tests (`--profile zipline-examples`). Also: `python -m pluto`
-as a process, the run over NATS JetStream, the stored script of a name, and the user errors (a message, an exit code, no
-traceback).
+as a process, Ctrl-C and SIGTERM, the run over NATS JetStream (and its stream deleted, also when interrupted), the stored
+script of a name (also two runs at once), dates, and the user errors (a message, an exit code, no traceback).
 """
+import asyncio
 import os
+import signal
 import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
+from unittest import mock
 
 import pandas as pd
 from click.testing import CliRunner
@@ -23,6 +27,7 @@ from zipline.utils import cache
 
 from pluto import backtest, examples
 from pluto.__main__ import main
+from pluto.bus import BusError, InMemoryBus
 from pluto.test_utils import test_utils
 
 from tests import nats_support
@@ -101,14 +106,30 @@ class _Command(object):
             f.write(source)
         return path
 
+    def start_process(self, script, start, end, *args):
+        return subprocess.Popen(
+            [sys.executable, '-m', 'pluto', 'run', script, '-s', start, '-e', end, '--root', self.root, *args],
+            cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    def interrupt(self, signum, *args, while_running=None):
+        """Starts the longest run of the universe, signals it after a few seconds (calling ``while_running`` first)."""
+        script = examples.EXAMPLE_MODULES['buy_and_hold'][1]
+        process = self.start_process(script, '2004-01-02', '2014-12-31', *args)
+        time.sleep(5)
+        self.assertIsNone(process.poll(), 'the run ended before it was interrupted')
+        if while_running is not None:
+            while_running()
+        process.send_signal(signum)
+        _, stderr = process.communicate(timeout=60)
+        self.assertNotEqual(process.returncode, 0, stderr)
+        self.assertIn('Aborted', stderr)
+
 
 class RunCommandTests(_Command, unittest.TestCase):
     @parameterized.expand(sorted(examples.EXAMPLE_MODULES))
     def test_an_example_gives_zipline_results(self, name):
         args, script = examples.EXAMPLE_MODULES[name]
         options = ['--capital-base', repr(args['capital_base']), '--profile', 'zipline-examples']
-        if args['max_leverage'] is not None:
-            options += ['--max-leverage', repr(args['max_leverage'])]
 
         actual = self.run_frame(script, _day(args['start']), _day(args['end']), *options)
         desired = self.expected[name]
@@ -153,6 +174,43 @@ class RunCommandTests(_Command, unittest.TestCase):
         self.assertEqual(first['longs_count'].iloc[-1], 1)
         self.assertEqual(other['longs_count'].max(), 0)
 
+    def test_two_runs_at_once_of_scripts_with_the_same_file_name(self):
+        buys = self.write_script('at_once_a', 'strategy.py', BUYS_AAPL)
+        idle = self.write_script('at_once_b', 'strategy.py', DOES_NOTHING)
+        outputs = [os.path.join(self._tmp.name, 'at_once_{}.pkl'.format(i)) for i in (0, 1)]
+        processes = [self.start_process(script, '2008-01-01', '2008-02-01', '-o', output)
+                     for script, output in zip((buys, idle), outputs)]
+        for process in processes:
+            _, stderr = process.communicate(timeout=300)
+            self.assertEqual(process.returncode, 0, stderr)
+
+        self.assertEqual(pd.read_pickle(outputs[0])['longs_count'].iloc[-1], 1)
+        self.assertEqual(pd.read_pickle(outputs[1])['longs_count'].max(), 0)
+
+    @parameterized.expand([('ctrl_c', signal.SIGINT), ('sigterm', signal.SIGTERM)])
+    def test_a_run_stops_on(self, _, signum):
+        self.interrupt(signum)
+
+    def test_dates_are_days(self):
+        """A time of day and a time zone are dropped: the run ends on the day written."""
+        frame = self.run_frame(examples.EXAMPLE_MODULES['buy_and_hold'][1], '2008-01-01', '2008-01-31T20:00-05:00')
+        self.assertEqual(len(frame), 21)
+        self.assertEqual(frame.index[-1].date(), pd.Timestamp('2008-01-31').date())
+
+    def test_results_are_written_when_only_closing_the_bus_fails(self):
+        class FailingClose(InMemoryBus):
+            def close(self):
+                super().close()
+                raise BusError('the server did not delete the stream')
+
+        script = examples.EXAMPLE_MODULES['buy_and_hold'][1]
+        output = os.path.join(self._tmp.name, 'failing_close.pkl')
+        with mock.patch('pluto.__main__._bus', lambda kind, url: FailingClose()):
+            result = self.invoke(script, '-s', '2008-01-01', '-e', '2008-02-01', '-o', output)
+
+        self.assert_user_error(result, 'the run is complete', 'the server did not delete the stream')
+        self.assertEqual(len(pd.read_pickle(output)), 22)
+
     def test_user_errors(self):
         script = examples.EXAMPLE_MODULES['buy_and_hold'][1]
         broken = self.write_script('broken', 'broken.py', 'def initialize(context):\n    return (\n')
@@ -179,9 +237,21 @@ class RunCommandTests(_Command, unittest.TestCase):
         with self.subTest('outside the data'):
             self.assert_user_error(
                 self.invoke(script, '-s', '2001-01-01', '-e', '2001-02-01'), 'the test universe has data from')
+        with self.subTest('after the last trade'):
+            self.assert_user_error(
+                self.invoke(script, '-s', '2015-02-02', '-e', '2015-03-02'), 'to 2014-12-31')
         with self.subTest('not a date'):
             self.assert_user_error(
                 self.invoke(script, '-s', 'yesterday-ish', '-e', '2008-02-01'), 'is not a date')
+        with self.subTest('an empty date'):
+            self.assert_user_error(self.invoke(script, '-s', '', '-e', '2008-02-01'), 'is not a date')
+        with self.subTest('no output directory'):
+            started = time.perf_counter()
+            self.assert_user_error(
+                self.invoke(script, '-s', '2004-01-02', '-e', '2014-12-31', '-o',
+                            os.path.join(self._tmp.name, 'nope', 'out.pkl')),
+                'does not exist')
+            self.assertLess(time.perf_counter() - started, 5)  # refused before the run
 
 
 @nats_support.needs_server
@@ -193,6 +263,26 @@ class RunCommandOverNatsTests(_Command, unittest.TestCase):
         in_memory = self.run_frame(script, '2008-01-01', '2008-04-01')
         over_nats = self.run_frame(script, '2008-01-01', '2008-04-01', '--bus', 'nats')
         self.assertEqual(test_utils.frame_errors(in_memory, over_nats), [])
+
+    def test_an_interrupted_run_deletes_its_stream(self):
+        before = _stream_names()
+        during = []
+        self.interrupt(signal.SIGINT, '--bus', 'nats', while_running=lambda: during.extend(_stream_names() - before))
+        self.assertEqual(len(during), 1)  # the run's stream, while it ran
+        self.assertEqual(_stream_names() - before, set())
+
+
+def _stream_names():
+    import nats
+
+    async def names():
+        connection = await nats.connect(nats_support.jetstream.DEFAULT_URL)
+        try:
+            return {info.config.name for info in await connection.jetstream().streams_info()}
+        finally:
+            await connection.close()
+
+    return asyncio.run(names())
 
 
 if __name__ == '__main__':

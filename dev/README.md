@@ -52,13 +52,15 @@ pluto ingest test                                     # Zipline's example data i
 pluto run pluto/examples/dual_moving_average.py -s 2011-01-01 -e 2012-12-31 -o dma.pkl
 ```
 
-`pluto run STRATEGY_FILE` backtests a strategy script from `--start` to `--end` (both days included) through the
-controller, the broker service, the strategy's runtime and the metrics consumer, prints a summary (sessions, total return,
-maximum drawdown, Sharpe ratio, ending value, run time) and with `-o FILE` writes the daily performance frame as a pandas
-pickle, as `zipline run -o` does (`pluto.finance.metrics.performance.PerformanceTracker`: Zipline's daily packet plus the
-cumulative risk metrics). Flags: `--capital-base` (10,000,000 by default, as `zipline run`), `--max-leverage`,
-`--profile`, `--universe`, `--root` (Pluto's directory, `~/.pluto` by default), `--bus memory|nats` and `--nats-url`
-(`--bus nats` runs on a NATS JetStream stream that is deleted at the end). `python -m pluto` is the same command.
+`pluto run STRATEGY_FILE` backtests a strategy script from `--start` to `--end` (both days included; a time of day or a
+time zone is dropped) through the controller, the broker service, the strategy's runtime and the metrics consumer, prints
+a summary (sessions, total return, maximum drawdown, Sharpe ratio, ending value, run time) and with `-o FILE` writes the
+daily performance frame as a pandas pickle, as `zipline run -o` does (`pluto.finance.metrics.performance.PerformanceTracker`:
+Zipline's daily packet plus the cumulative risk metrics). Flags: `--capital-base` (10,000,000 by default, as
+`zipline run`), `--profile`, `--universe`, `--root` (Pluto's directory, `~/.pluto` by default), `--bus memory|nats` and
+`--nats-url` (`--bus nats` runs on a NATS JetStream stream that is deleted at the end, also when the run fails or is
+interrupted with Ctrl-C or SIGTERM). Leverage limits are the script's (`set_max_leverage`), as in Zipline. `python -m pluto`
+is the same command.
 
 Costs are not the script's (the owner's rule; the vault's "Environment Profile" is a proposal): `--profile` names them.
 `zipline-default`, the default, has the cost models `zipline run` uses (Zipline's blotter defaults: `PerShare()`,
@@ -68,12 +70,14 @@ example's stored results were computed (`tests/test_pluto_run_command.py` checks
 atol=0).
 
 Supported today: daily bars only (minute mode is not checked against Zipline and is refused), the `test` universe only
-(9 US equities, 2004 to 2014; a run outside its data is refused), one strategy per run, in one process. A user error (a
-missing file, a syntax error in the script, a universe not ingested, dates out of order or outside the data) prints a
-message and exits with a non-zero code; an error raised by the strategy's own code keeps its traceback.
+(9 US equities, from 2004-01-02 to 2014-12-31, the last day an asset of it trades; a run outside it is refused), one
+strategy per run, in one process. A user error (a missing file, a syntax error in the script, a universe not ingested,
+dates out of order or outside the data, an output directory that does not exist, a NATS failure) prints a message and
+exits with a non-zero code; an error raised by the strategy's own code keeps its traceback. If the run completes but its
+NATS stream cannot be deleted, the results are still printed and written, then the command fails.
 
-The script is stored as `<root>/strategies/<file name without .py>.py`; a different script with the same file name
-replaces it, so a run always runs the file it was given.
+The script is stored as `<root>/strategies/<file name without .py>-<hash of its content>.py`, so runs of different
+scripts with the same file name, also at the same time, each run their own.
 
 ## How a run is driven: phases on the bus
 
